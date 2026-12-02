@@ -1,0 +1,23 @@
+<Window x:Class="MBoard.Server.CandidateWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        ResizeMode="NoResize"
+        SizeToContent="WidthAndHeight">
+    <Border Background="#F71E222B"
+            BorderBrush="#33FFFFFF"
+            BorderThickness="1"
+            CornerRadius="8"
+            Padding="5"
+            MinWidth="210">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.38" Color="Black"/>
+        </Border.Effect>
+        <StackPanel x:Name="RowsPanel" Orientation="Vertical"/>
+    </Border>
+</Window>
