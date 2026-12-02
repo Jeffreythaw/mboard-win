@@ -1,0 +1,38 @@
+name: Build MBoard Windows (TSF + .NET)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Run MBoard.Core Tests (24 Pyidaungsu + Suggestions)
+        run: dotnet run --project tests/MBoard.Core.Tests -c Release
+
+      - name: Build MBoardTSF.dll (x64)
+        run: |
+          cmake -S src/MBoard.TSF -B build/tsf-x64 -A x64
+          cmake --build build/tsf-x64 --config Release
+
+      - name: Build MBoard.Server (win-x64)
+        run: dotnet publish src/MBoard.Server -c Release -r win-x64 --self-contained false -o build/server
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mboard-win-x64
+          path: |
+            build/tsf-x64/Release/MBoardTSF.dll
+            build/server/
+            resources/
