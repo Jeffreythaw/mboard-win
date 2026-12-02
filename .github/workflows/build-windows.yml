@@ -1,4 +1,4 @@
-name: Build MBoard Windows (TSF + .NET + Installer)
+name: Build MBoard Windows (TSF + .NET)
 
 on:
   push:
@@ -32,20 +32,31 @@ jobs:
       - name: Build MBoard.Server (win-x64)
         run: dotnet publish src/MBoard.Server -c Release -r win-x64 --self-contained false -o build/server
 
-      - name: Build Inno Setup Installer (MBoardSetup.exe)
-        run: iscc installer\MBoardSetup.iss
+      - name: Package MBoard-win-x64.zip + SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build/dist/resources | Out-Null
+          Copy-Item build/tsf-x64/Release/MBoardTSF.dll build/dist/
+          Copy-Item build/server/* build/dist/ -Recurse
+          Copy-Item resources/* build/dist/resources/ -Recurse
+          Copy-Item README.md, LICENSE build/dist/
+          Compress-Archive -Path build/dist/* -DestinationPath build/MBoard-win-x64.zip -Force
+          $hash = (Get-FileHash build/MBoard-win-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  MBoard-win-x64.zip" | Out-File -Encoding ascii build/MBoard-win-x64.zip.sha256
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mboard-win-installer-x64
+          name: mboard-win-x64
           path: |
-            build/installer/*.exe
-            build/tsf-x64/Release/MBoardTSF.dll
+            build/MBoard-win-x64.zip
+            build/MBoard-win-x64.zip.sha256
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: build/installer/*.exe
+          files: |
+            build/MBoard-win-x64.zip
+            build/MBoard-win-x64.zip.sha256
