@@ -1,10 +1,16 @@
-name: Build MBoard Windows (TSF + .NET)
+name: Build & Release MBoard Windows (TSF + .NET + Installer)
 
 on:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version string (e.g. 0.4.0)'
+        required: false
+        default: '0.4.0'
 
 permissions:
   contents: write
@@ -16,12 +22,30 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+            $version = $tag.TrimStart('v')
+          } elseif ("${{ inputs.version }}" -ne "") {
+            $version = "${{ inputs.version }}".TrimStart('v')
+            $tag = "v$version"
+          } else {
+            $version = "0.4.0"
+            $tag = "v0.4.0"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved tag=$tag version=$version"
+
       - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Run MBoard.Core Tests (24 Pyidaungsu + Suggestions)
+      - name: Run MBoard.Core Tests (24 Pyidaungsu + Suggestions + AI Key Rotation)
         run: dotnet run --project tests/MBoard.Core.Tests -c Release
 
       - name: Build MBoardTSF.dll (x64)
@@ -29,34 +53,67 @@ jobs:
           cmake -S src/MBoard.TSF -B build/tsf-x64 -A x64
           cmake --build build/tsf-x64 --config Release
 
-      - name: Build MBoard.Server (win-x64)
-        run: dotnet publish src/MBoard.Server -c Release -r win-x64 --self-contained false -o build/server
+      - name: Publish MBoard.Server (win-x64 self-contained)
+        run: dotnet publish src/MBoard.Server -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -o build/server
 
-      - name: Package MBoard-win-x64.zip + SHA-256
+      - name: Stage dist & package MBoard-win-x64.zip + SHA-256
         shell: pwsh
         run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
           New-Item -ItemType Directory -Force -Path build/dist/resources | Out-Null
           Copy-Item build/tsf-x64/Release/MBoardTSF.dll build/dist/
           Copy-Item build/server/* build/dist/ -Recurse
           Copy-Item resources/* build/dist/resources/ -Recurse
           Copy-Item README.md, LICENSE build/dist/
-          Compress-Archive -Path build/dist/* -DestinationPath build/MBoard-win-x64.zip -Force
-          $hash = (Get-FileHash build/MBoard-win-x64.zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  MBoard-win-x64.zip" | Out-File -Encoding ascii build/MBoard-win-x64.zip.sha256
+          $zipPath = "build/MBoard-$tag-win-x64.zip"
+          Compress-Archive -Path build/dist/* -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  MBoard-$tag-win-x64.zip" | Out-File -Encoding ascii "$zipPath.sha256"
+
+      - name: Build Windows Installer (.exe) with Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $isccPath = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          $version = "${{ steps.ver.outputs.version }}"
+          & $isccPath "/DAppVersion=$version" "installer\MBoardSetup.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exeName = "MBoard-Setup-v$version-x64.exe"
+          $exePath = "build/$exeName"
+          $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $exeName" | Out-File -Encoding ascii "$exePath.sha256"
+          Get-ChildItem build/MBoard-*
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mboard-win-x64
+          name: mboard-win-x64-installer
           path: |
-            build/MBoard-win-x64.zip
-            build/MBoard-win-x64.zip.sha256
+            build/MBoard-Setup-v*-x64.exe
+            build/MBoard-Setup-v*-x64.exe.sha256
+            build/MBoard-v*-win-x64.zip
+            build/MBoard-v*-win-x64.zip.sha256
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: MBoard Windows ${{ steps.ver.outputs.tag }}
           generate_release_notes: true
+          prerelease: ${{ contains(steps.ver.outputs.tag, '-') }}
           files: |
-            build/MBoard-win-x64.zip
-            build/MBoard-win-x64.zip.sha256
+            build/MBoard-Setup-v*-x64.exe
+            build/MBoard-Setup-v*-x64.exe.sha256
+            build/MBoard-v*-win-x64.zip
+            build/MBoard-v*-win-x64.zip.sha256

@@ -50,6 +50,8 @@ public sealed class BurmeseComposition
             return false;
         if (_raw.EndsWith($"{Virama}{ESign}", StringComparison.Ordinal))
             return false;
+        if (HasPendingStackBase(_raw))
+            return false;
 
         return true;
     }
@@ -58,9 +60,15 @@ public sealed class BurmeseComposition
     {
         if (string.IsNullOrEmpty(piece)) return;
 
-        // Handle kinzi: consonant cluster ending in င + ် + ္ -> keep as kinzi prefix င်္
+        // Handle virama: if preceded by base + ေ (e.g. လိမေ + ္ or ဣနေ + ္), defer ေ until stacked consonant arrives
         if (piece == Virama.ToString())
         {
+            if (_raw.Length >= 2 && _raw[^1] == ESign && IsBase(_raw[^2]))
+            {
+                char baseChar = _raw[^2];
+                _raw = _raw[..^2] + $"{Zwnj}{ESign}{baseChar}{Virama}";
+                return;
+            }
             _raw += Virama;
             return;
         }
@@ -84,7 +92,7 @@ public sealed class BurmeseComposition
             return;
         }
 
-        // Base consonant arriving after preposed ေ or kinzi+ေ
+        // Base consonant arriving after preposed ေ, kinzi+ေ, or pending pre-stack (\u200C + ေ + base + ္)
         if (IsBase(piece[0]))
         {
             if (_raw == $"{Zwnj}{ESign}" || _raw == ESign.ToString())
@@ -96,6 +104,12 @@ public sealed class BurmeseComposition
             {
                 // Move ေ after the stacked consonant: e.g. င်္ေ + ဘ -> င်္ဘေ
                 _raw = _raw[..^1] + piece + ESign;
+                return;
+            }
+            if (HasPendingStackBase(_raw))
+            {
+                char baseChar = _raw[^2];
+                _raw = _raw[..^4] + $"{baseChar}{Virama}{piece}{ESign}";
                 return;
             }
             _raw += piece;
@@ -123,8 +137,18 @@ public sealed class BurmeseComposition
 
     private static bool IsBase(char c) => (c >= '\u1000' && c <= '\u102A') || c == '\u103F';
 
+    private static bool HasPendingStackBase(string s) =>
+        s.Length >= 4 && s[^4] == Zwnj && s[^3] == ESign && IsBase(s[^2]) && s[^1] == Virama;
+
     private static bool ShouldUseTallAa(string syllable)
     {
+        // Strip optional trailing ေ for stack check
+        string check = syllable.EndsWith(ESign) ? syllable[..^1] : syllable;
+
+        // ဒ္ဒ / ဒ္ဓ (+ optional ေ) take tall ါ (Pyidaungsu MM R41–R42)
+        if (check.Length >= 3 && check[^3] == 'ဒ' && check[^2] == Virama && (check[^1] == 'ဒ' || check[^1] == 'ဓ'))
+            return true;
+
         // Find the last base consonant (after any virama/kinzi) and check if blocking medials exist after it
         int lastBaseIdx = -1;
         for (int i = 0; i < syllable.Length; i++)
@@ -143,6 +167,11 @@ public sealed class BurmeseComposition
         if (lastBaseIdx < 0) return false;
         char baseChar = syllable[lastBaseIdx];
         if (!TallAaConsonants.Contains(baseChar)) return false;
+
+        // Subscripted under virama (e.g. က္ခာ) uses round ာ, whereas kinzi (င်္ဂါ) uses tall ါ
+        bool isSubscripted = lastBaseIdx >= 1 && syllable[lastBaseIdx - 1] == Virama
+            && !(lastBaseIdx >= 2 && syllable[lastBaseIdx - 2] == Asat);
+        if (isSubscripted) return false;
 
         // If ျ (103B), ြ (103C), ွ (103D), or ှ (103E) is present after the base consonant, use round ာ
         for (int i = lastBaseIdx + 1; i < syllable.Length; i++)

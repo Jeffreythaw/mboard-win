@@ -122,10 +122,35 @@ var nextEn = engine.SuggestNextWord("please", isBurmese: false).Select(x => x.Ti
 if (!nextEn.Contains("let me know")) { Console.WriteLine("FAIL en next please"); fails++; }
 else Console.WriteLine($"PASS en next please -> [{string.Join(", ", nextEn)}]");
 
+// AIKeyPool & AIKeyRotator tests
+void Check(string name, bool cond)
+{
+    if (!cond) { Console.WriteLine($"FAIL {name}"); fails++; }
+    else Console.WriteLine($"PASS {name}");
+}
+Check("resolveKeys legacy single", AIKeyPool.ResolveKeys(" k1 ", null).SequenceEqual(new[] { "k1" }));
+Check("resolveKeys 3-key pool", AIKeyPool.ResolveKeys("", new[] { "k1", " ", "k2", "k3" }).SequenceEqual(new[] { "k1", "k2", "k3" }));
+Check("resolveKeys dedupe", AIKeyPool.ResolveKeys("k1", new[] { "k1", "k2", "k3", "k2" }).SequenceEqual(new[] { "k1", "k2", "k3" }));
+var gemUrl = AIKeyPool.BuildGeminiGenerateContentUrl("gemini-3.5-flash-lite");
+Check("gemini URL has no query key", gemUrl.StartsWith("https://generativelanguage.googleapis.com/") && !gemUrl.Contains("key="));
+Check("gemini header name", AIKeyPool.GeminiHeaderName == "x-goog-api-key");
+Check("rotate on HTTP 429", AIKeyPool.ShouldRotateOnResponse((System.Net.HttpStatusCode)429, null));
+Check("rotate on RESOURCE_EXHAUSTED", AIKeyPool.ShouldRotateOnResponse(System.Net.HttpStatusCode.BadRequest, "{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}"));
+Check("no rotate on HTTP 500", !AIKeyPool.ShouldRotateOnResponse(System.Net.HttpStatusCode.InternalServerError, "server error"));
+
+var rot = new AIKeyRotator();
+Check("rotator start 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
+rot.AdvanceAfterFailure(0, 3);
+Check("rotator advance 1", rot.OrderedIndices(3).SequenceEqual(new[] { 1, 2, 0 }));
+rot.RecordSuccess(1, 3);
+Check("rotator keep 1", rot.OrderedIndices(3).SequenceEqual(new[] { 1, 2, 0 }));
+rot.AdvanceAfterFailure(2, 3);
+Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
+
 if (fails > 0)
 {
     Console.Error.WriteLine($"{fails} test(s) failed.");
     return 1;
 }
-Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion tests PASSED!");
+Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation tests PASSED!");
 return 0;

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -6,20 +7,112 @@ namespace MBoard.Core;
 
 public sealed class AIConfig
 {
+    public const string DefaultGeminiModel = "gemini-3.5-flash-lite";
+
     public bool Enabled { get; set; }
     public string Provider { get; set; } = "gemini"; // "gemini" or "openai-compatible"
-    public string Model { get; set; } = "gemini-2.5-flash-lite";
+    public string Model { get; set; } = DefaultGeminiModel;
     public string ApiKey { get; set; } = "";
+    public List<string>? ApiKeys { get; set; } = new() { "", "", "" };
     public string BaseURL { get; set; } = "https://api.openai.com/v1/chat/completions";
+
+    public List<string> ResolveApiKeys() => AIKeyPool.ResolveKeys(ApiKey, ApiKeys);
+    public bool HasApiKey => ResolveApiKeys().Count > 0;
+}
+
+public static class AIKeyPool
+{
+    public const string GeminiHeaderName = "x-goog-api-key";
+
+    private static readonly HashSet<string> RetiredGeminiModels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash-lite",
+        "gemini-2.0-flash",
+    };
+
+    public static bool IsRetiredGeminiModel(string? model) =>
+        !string.IsNullOrWhiteSpace(model) && RetiredGeminiModels.Contains(model.Trim());
+
+    public static List<string> ResolveKeys(string? apiKey, IEnumerable<string>? apiKeys)
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        void AddIfValid(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            var t = raw.Trim();
+            if (seen.Add(t)) result.Add(t);
+        }
+
+        AddIfValid(apiKey);
+        if (apiKeys != null)
+        {
+            foreach (var k in apiKeys) AddIfValid(k);
+        }
+        return result;
+    }
+
+    public static string BuildGeminiGenerateContentUrl(string? model)
+    {
+        var m = string.IsNullOrWhiteSpace(model) ? AIConfig.DefaultGeminiModel : model.Trim();
+        return $"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent";
+    }
+
+    public static bool ShouldRotateOnResponse(HttpStatusCode statusCode, string? responseBody)
+    {
+        int code = (int)statusCode;
+        if (code == 429 || code == 401 || code == 403) return true;
+        if (!string.IsNullOrWhiteSpace(responseBody))
+        {
+            var lower = responseBody.ToLowerInvariant();
+            if (lower.Contains("resource_exhausted") || lower.Contains("quota") || lower.Contains("rate limit"))
+                return true;
+        }
+        return false;
+    }
+}
+
+public sealed class AIKeyRotator
+{
+    private readonly object _lock = new();
+    private int _activeIndex;
+
+    public int[] OrderedIndices(int count)
+    {
+        if (count <= 0) return Array.Empty<int>();
+        lock (_lock)
+        {
+            int start = ((_activeIndex % count) + count) % count;
+            var order = new int[count];
+            for (int i = 0; i < count; i++) order[i] = (start + i) % count;
+            return order;
+        }
+    }
+
+    public void RecordSuccess(int index, int count)
+    {
+        if (count <= 0) return;
+        lock (_lock) { _activeIndex = ((index % count) + count) % count; }
+    }
+
+    public void AdvanceAfterFailure(int index, int count)
+    {
+        if (count <= 0) return;
+        lock (_lock) { _activeIndex = (index + 1) % count; }
+    }
 }
 
 /// <summary>
 /// Privacy-guarded AI completion helper for Windows (%APPDATA%\MBoard\ai-config.json).
+/// Uses x-goog-api-key header auth and automatic multi-key quota rotation.
 /// Never sends strings containing digits, emails, or URLs.
 /// </summary>
 public sealed class AISuggester
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(3) };
+    private static readonly AIKeyRotator KeyRotator = new();
     public string ConfigPath { get; }
 
     public AISuggester()
@@ -43,11 +136,18 @@ public sealed class AISuggester
         {
             var json = File.ReadAllText(ConfigPath, Encoding.UTF8);
             var cfg = JsonSerializer.Deserialize<AIConfig>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new AIConfig();
-            if (!cfg.Enabled && !string.IsNullOrWhiteSpace(cfg.ApiKey))
+            bool dirty = false;
+            if (!cfg.Enabled && cfg.HasApiKey)
             {
                 cfg.Enabled = true;
-                SaveConfig(cfg);
+                dirty = true;
             }
+            if (cfg.Provider.Equals("gemini", StringComparison.OrdinalIgnoreCase) && AIKeyPool.IsRetiredGeminiModel(cfg.Model))
+            {
+                cfg.Model = AIConfig.DefaultGeminiModel;
+                dirty = true;
+            }
+            if (dirty) SaveConfig(cfg);
             return cfg;
         }
         catch
@@ -76,7 +176,8 @@ public sealed class AISuggester
     public async Task<List<SuggestionItem>> FetchCompletionsAsync(string prefix, string? previousWord, bool isBurmese, CancellationToken ct)
     {
         var cfg = LoadConfig();
-        if (!cfg.Enabled || string.IsNullOrWhiteSpace(cfg.ApiKey) || !IsSafePrefix(prefix))
+        var keys = cfg.ResolveApiKeys();
+        if (!cfg.Enabled || keys.Count == 0 || !IsSafePrefix(prefix))
             return new List<SuggestionItem>();
 
         var lang = isBurmese ? "Burmese (Myanmar Unicode)" : "English";
@@ -86,36 +187,59 @@ public sealed class AISuggester
         try
         {
             string? rawText = null;
-            if (cfg.Provider.Equals("openai-compatible", StringComparison.OrdinalIgnoreCase))
+            foreach (int idx in KeyRotator.OrderedIndices(keys.Count))
             {
-                using var req = new HttpRequestMessage(HttpMethod.Post, cfg.BaseURL);
-                req.Headers.Add("Authorization", $"Bearer {cfg.ApiKey.Trim()}");
-                var body = JsonSerializer.Serialize(new
+                ct.ThrowIfCancellationRequested();
+                string key = keys[idx];
+                HttpResponseMessage resp;
+                if (cfg.Provider.Equals("openai-compatible", StringComparison.OrdinalIgnoreCase))
                 {
-                    model = cfg.Model,
-                    messages = new[] { new { role = "user", content = prompt } },
-                    temperature = 0.2,
-                    max_tokens = 60
-                });
-                req.Content = new StringContent(body, Encoding.UTF8, "application/json");
-                using var resp = await Http.SendAsync(req, ct);
-                if (!resp.IsSuccessStatusCode) return new List<SuggestionItem>();
-                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-                rawText = doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString();
-            }
-            else
-            {
-                var model = string.IsNullOrWhiteSpace(cfg.Model) ? "gemini-2.5-flash-lite" : cfg.Model;
-                var url = $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={cfg.ApiKey.Trim()}";
-                var body = JsonSerializer.Serialize(new
+                    using var req = new HttpRequestMessage(HttpMethod.Post, cfg.BaseURL);
+                    req.Headers.Add("Authorization", $"Bearer {key}");
+                    var body = JsonSerializer.Serialize(new
+                    {
+                        model = cfg.Model,
+                        messages = new[] { new { role = "user", content = prompt } },
+                        temperature = 0.2,
+                        max_tokens = 60
+                    });
+                    req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                    resp = await Http.SendAsync(req, ct);
+                }
+                else
                 {
-                    contents = new[] { new { parts = new[] { new { text = prompt } } } },
-                    generationConfig = new { temperature = 0.2, maxOutputTokens = 60, responseMimeType = "application/json" }
-                });
-                using var resp = await Http.PostAsync(url, new StringContent(body, Encoding.UTF8, "application/json"), ct);
-                if (!resp.IsSuccessStatusCode) return new List<SuggestionItem>();
-                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-                rawText = doc.RootElement.GetProperty("candidates")[0].GetProperty("content").GetProperty("parts")[0].GetProperty("text").GetString();
+                    var url = AIKeyPool.BuildGeminiGenerateContentUrl(cfg.Model);
+                    using var req = new HttpRequestMessage(HttpMethod.Post, url);
+                    req.Headers.Add(AIKeyPool.GeminiHeaderName, key);
+                    var body = JsonSerializer.Serialize(new
+                    {
+                        contents = new[] { new { parts = new[] { new { text = prompt } } } },
+                        generationConfig = new { temperature = 0.2, maxOutputTokens = 60, responseMimeType = "application/json" }
+                    });
+                    req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                    resp = await Http.SendAsync(req, ct);
+                }
+
+                using (resp)
+                {
+                    var respBody = await resp.Content.ReadAsStringAsync(ct);
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        if (AIKeyPool.ShouldRotateOnResponse(resp.StatusCode, respBody))
+                        {
+                            KeyRotator.AdvanceAfterFailure(idx, keys.Count);
+                            continue;
+                        }
+                        return new List<SuggestionItem>();
+                    }
+
+                    KeyRotator.RecordSuccess(idx, keys.Count);
+                    using var doc = JsonDocument.Parse(respBody);
+                    rawText = cfg.Provider.Equals("openai-compatible", StringComparison.OrdinalIgnoreCase)
+                        ? doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString()
+                        : doc.RootElement.GetProperty("candidates")[0].GetProperty("content").GetProperty("parts")[0].GetProperty("text").GetString();
+                    break;
+                }
             }
 
             if (string.IsNullOrWhiteSpace(rawText)) return new List<SuggestionItem>();
