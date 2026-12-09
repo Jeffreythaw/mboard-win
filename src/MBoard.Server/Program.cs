@@ -31,8 +31,12 @@ public static class Program
         var popup = new CandidateWindow();
         popup.CandidateClicked += item => engine.AcceptByClick(item);
 
-        using var mmIcon = ModeIcon("MM", Color.FromArgb(0x2B, 0x6C, 0xE5));
-        using var enIcon = ModeIcon("EN", Color.FromArgb(0x4B, 0x55, 0x63));
+        using var mmIcon = ModeIcon("MM", Color.FromArgb(0x2B, 0x6C, 0xE5), false);
+        using var enIcon = ModeIcon("EN", Color.FromArgb(0x4B, 0x55, 0x63), false);
+        using var mmBusyIcon = ModeIcon("MM", Color.FromArgb(0x2B, 0x6C, 0xE5), true);
+        using var enBusyIcon = ModeIcon("EN", Color.FromArgb(0x4B, 0x55, 0x63), true);
+        bool isBurmese = true;
+        string? activity = null;
 
         using var tray = new NotifyIcon
         {
@@ -41,23 +45,104 @@ public static class Program
             Icon = mmIcon
         };
 
+        void RefreshTray()
+        {
+            bool busy = activity is "rewriting" or "grammar";
+            tray.Icon = isBurmese ? (busy ? mmBusyIcon : mmIcon) : (busy ? enBusyIcon : enIcon);
+            var mode = isBurmese ? "MM" : "EN";
+            tray.Text = activity switch
+            {
+                "rewriting" => $"MBoard ({mode}) ✦ Rewriting…",
+                "grammar" => $"MBoard ({mode}) ✦ Checking grammar…",
+                _ => $"MBoard ({mode}) — Shift+Space to switch",
+            };
+        }
+
+        void OpenFile(string path)
+        {
+            try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
+            catch (Exception ex) { PipeServer.Log($"open {Path.GetFileName(path)} failed: {ex.Message}"); }
+        }
+
         var modeItem = new ToolStripMenuItem("Mode: MM (Burmese) → Switch to EN (Shift+Space)");
         modeItem.Click += (_, _) => engine.ToggleLanguage();
 
-        var sugItem = new ToolStripMenuItem("Word Suggestions") { Checked = true, CheckOnClick = true };
+        var sugItem = new ToolStripMenuItem("Word Suggestions") { Checked = engine.SuggestionsEnabled, CheckOnClick = true };
         sugItem.CheckedChanged += (_, _) => engine.SuggestionsEnabled = sugItem.Checked;
+
+        var learnItem = new ToolStripMenuItem("Learn My Words") { Checked = engine.LearningEnabled, CheckOnClick = true };
+        learnItem.CheckedChanged += (_, _) => engine.LearningEnabled = learnItem.Checked;
+
+        var replaceItem = new ToolStripMenuItem("Auto Text Replacement (Space)") { Checked = engine.AutoTextReplacement, CheckOnClick = true };
+        replaceItem.CheckedChanged += (_, _) => engine.AutoTextReplacement = replaceItem.Checked;
+
+        var editReplacements = new ToolStripMenuItem("Edit Text Replacements…");
+        editReplacements.Click += (_, _) => OpenFile(engine.TextReplacementsPath);
+
+        var rewriteItem = new ToolStripMenuItem("✦ AI Rewrite (Ctrl+Alt+R)") { Checked = engine.RewriteEnabled, CheckOnClick = true };
+        rewriteItem.CheckedChanged += (_, _) => engine.RewriteEnabled = rewriteItem.Checked;
+
+        var grammarItem = new ToolStripMenuItem("✦ Auto Grammar") { Checked = engine.AutoGrammarEnabled, CheckOnClick = true };
+        grammarItem.CheckedChanged += (_, _) => engine.AutoGrammarEnabled = grammarItem.Checked;
 
         var aiConfigItem = new ToolStripMenuItem("Configure AI Key…");
         aiConfigItem.Click += (_, _) =>
         {
             _ = engine.AI.LoadConfig();
-            Process.Start(new ProcessStartInfo(engine.AI.ConfigPath) { UseShellExecute = true });
+            OpenFile(engine.AI.ConfigPath);
         };
+
+        var rewriteSettings = new ToolStripMenuItem("Rewrite / Grammar Settings…");
+        rewriteSettings.Click += (_, _) => OpenFile(engine.RewriteConfigPath);
+
+        var clearItem = new ToolStripMenuItem("Clear Learned Words…");
+        clearItem.Click += (_, _) =>
+        {
+            var answer = System.Windows.Forms.MessageBox.Show("Forget every word and phrase MBoard has learned from your typing?",
+                "MBoard", MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
+            if (answer == DialogResult.OK) engine.ClearLearned();
+        };
+
+        var dataItem = new ToolStripMenuItem("Open MBoard Data Folder");
+        dataItem.Click += (_, _) => OpenFile(engine.DataDirectory);
+
+        string? updateUrl = null;
+        async Task CheckForUpdates(bool manual)
+        {
+            var result = await UpdateChecker.CheckAsync();
+            _ = app.Dispatcher.BeginInvoke(() =>
+            {
+                if (result.UpdateAvailable && result.LatestVersion is string v)
+                {
+                    if (!manual && engine.Settings.SkippedUpdateVersion == v) return;
+                    updateUrl = result.Url;
+                    tray.ShowBalloonTip(8000, "MBoard update available",
+                        $"MBoard {v} is available (you have {UpdateChecker.CurrentVersionText}). Click to download.", ToolTipIcon.Info);
+                }
+                else if (manual)
+                {
+                    updateUrl = result.Error is null ? null : UpdateChecker.ReleasesPage;
+                    tray.ShowBalloonTip(5000, "MBoard",
+                        result.Error is null ? $"You're up to date (MBoard {UpdateChecker.CurrentVersionText})."
+                                             : "Couldn't check for updates right now. Click to open the releases page.",
+                        ToolTipIcon.Info);
+                }
+            });
+        }
+        tray.BalloonTipClicked += (_, _) => { if (updateUrl is string url) OpenFile(url); };
+
+        var updateItem = new ToolStripMenuItem("Check for Updates…");
+        updateItem.Click += (_, _) => _ = CheckForUpdates(manual: true);
+
+        var autoUpdateItem = new ToolStripMenuItem("Check for Updates Automatically") { Checked = engine.Settings.CheckForUpdates, CheckOnClick = true };
+        autoUpdateItem.CheckedChanged += (_, _) => { engine.Settings.CheckForUpdates = autoUpdateItem.Checked; engine.SaveSettings(); };
+
+        var aboutItem = new ToolStripMenuItem($"MBoard {UpdateChecker.CurrentVersionText} for Windows") { Enabled = false };
 
         var exitItem = new ToolStripMenuItem("Exit MBoard Server");
         exitItem.Click += (_, _) =>
         {
-            engine.SaveLearnedEnglishNow();
+            engine.SaveLearnedNow();
             cts.Cancel();
             tray.Visible = false;
             popup.Close();
@@ -68,9 +153,28 @@ public static class Program
         menu.Items.Add(modeItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(sugItem);
+        menu.Items.Add(learnItem);
+        menu.Items.Add(replaceItem);
+        menu.Items.Add(editReplacements);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(rewriteItem);
+        menu.Items.Add(grammarItem);
         menu.Items.Add(aiConfigItem);
+        menu.Items.Add(rewriteSettings);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(clearItem);
+        menu.Items.Add(dataItem);
+        menu.Items.Add(updateItem);
+        menu.Items.Add(autoUpdateItem);
+        menu.Items.Add(aboutItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(exitItem);
+        menu.Opening += (_, _) =>
+        {
+            // rewrite-config.json may have been edited by hand.
+            grammarItem.Checked = engine.AutoGrammarEnabled;
+            rewriteItem.Checked = engine.RewriteEnabled;
+        };
         tray.ContextMenuStrip = menu;
         tray.MouseClick += (_, e) =>
         {
@@ -79,24 +183,46 @@ public static class Program
 
         // Events arrive on pipe threads while the engine lock may be held:
         // always marshal with BeginInvoke (never Invoke) so the UI thread can't deadlock with the engine.
-        engine.LanguageChanged += isBurmese =>
+        engine.LanguageChanged += burmese =>
         {
             app.Dispatcher.BeginInvoke(() =>
             {
-                tray.Icon = isBurmese ? mmIcon : enIcon;
-                tray.Text = isBurmese ? "MBoard (MM) — Shift+Space to switch" : "MBoard (EN) — Shift+Space to switch";
-                modeItem.Text = isBurmese
+                isBurmese = burmese;
+                RefreshTray();
+                modeItem.Text = burmese
                     ? "Mode: MM (Burmese) → Switch to EN (Shift+Space)"
                     : "Mode: EN (English) → Switch to MM (Shift+Space)";
             });
         };
+
+        engine.ActivityChanged += state =>
+        {
+            app.Dispatcher.BeginInvoke(() =>
+            {
+                activity = state is "rewriting" or "grammar" ? state : null;
+                RefreshTray();
+            });
+        };
+
+        engine.ConfigureAIRequested += () => app.Dispatcher.BeginInvoke(() => aiConfigItem.PerformClick());
 
         engine.CandidatesUpdated += (items, x, y, h, sel) =>
         {
             app.Dispatcher.BeginInvoke(() => popup.ShowCandidates(items, x, y, h, sel));
         };
 
-        app.Exit += (_, _) => engine.SaveLearnedEnglishNow();
+        app.Exit += (_, _) => engine.SaveLearnedNow();
+
+        if (engine.Settings.CheckForUpdates)
+        {
+            var updateTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+            updateTimer.Tick += (_, _) =>
+            {
+                updateTimer.Interval = TimeSpan.FromHours(24);
+                if (engine.Settings.CheckForUpdates) _ = CheckForUpdates(manual: false);
+            };
+            updateTimer.Start();
+        }
 
         _ = Task.Run(() => pipeServer.RunAsync(cts.Token));
         app.Run();
@@ -106,7 +232,7 @@ public static class Program
     private static extern bool DestroyIcon(IntPtr handle);
 
     /// <summary>Draws a small "MM" / "EN" badge for the tray, like the M / E menu-bar icons on macOS.</summary>
-    private static Icon ModeIcon(string label, Color background)
+    private static Icon ModeIcon(string label, Color background, bool busy)
     {
         using var bmp = new Bitmap(32, 32);
         using (var g = Graphics.FromImage(bmp))
@@ -126,6 +252,12 @@ public static class Program
             using var font = new Font("Segoe UI", 12, System.Drawing.FontStyle.Bold, GraphicsUnit.Pixel);
             var size = g.MeasureString(label, font);
             g.DrawString(label, font, Brushes.White, (32 - size.Width) / 2, (32 - size.Height) / 2);
+            if (busy)
+            {
+                // ✦ activity dot (AI request in flight), like the macOS menu-bar badge.
+                using var dot = new SolidBrush(Color.FromArgb(0xC0, 0x84, 0xFC));
+                g.FillEllipse(dot, 21, 0, 11, 11);
+            }
         }
         IntPtr h = bmp.GetHicon();
         try

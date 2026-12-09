@@ -45,14 +45,21 @@ public sealed class PipeServer
                 server = PipeFactory.Create();
                 await server.WaitForConnectionAsync(ct);
 
-                var buffer = new byte[4096];
-                int read = await server.ReadAsync(buffer, ct);
-                if (read <= 0) continue;
+                // Requests can carry up to ~1000 chars of document text: read the whole message.
+                using var message = new MemoryStream();
+                var buffer = new byte[16384];
+                do
+                {
+                    int read = await server.ReadAsync(buffer, ct);
+                    if (read <= 0) break;
+                    message.Write(buffer, 0, read);
+                } while (!IsMessageComplete(server) && message.Length < 1_048_576);
+                if (message.Length == 0) continue;
 
                 KeyEventResponse resp;
                 try
                 {
-                    var json = Encoding.UTF8.GetString(buffer, 0, read);
+                    var json = Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
                     var req = JsonSerializer.Deserialize<KeyEventRequest>(json) ?? new KeyEventRequest();
                     resp = Engine.HandleRequest(req);
                 }
@@ -81,6 +88,12 @@ public sealed class PipeServer
                 server?.Dispose();
             }
         }
+    }
+
+    private static bool IsMessageComplete(NamedPipeServerStream server)
+    {
+        try { return server.IsMessageComplete; }
+        catch (InvalidOperationException) { return true; } // byte-mode fallback pipe
     }
 
     internal static void Log(string message)
@@ -168,7 +181,7 @@ internal static class PipeFactory
                 IpcProtocol.PipeName,
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, ref sa);
+                PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, ref sa);
             if (handle.IsInvalid)
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             return new NamedPipeServerStream(PipeDirection.InOut, isAsync: true, isConnected: false, handle);

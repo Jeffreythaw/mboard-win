@@ -37,6 +37,15 @@ public sealed class KeyEventRequest
     /// <summary>Screen position (physical pixels) of the bottom of the caret line.</summary>
     public int CaretY { get; set; }
     public int CaretHeight { get; set; } = 20;
+    /// <summary>Document text right before the caret (before the composition, if any); null when the app
+    /// does not expose its text. Up to 64 chars, or up to 1000 for Ctrl+Alt hotkeys and server pokes.</summary>
+    public string? Before { get; set; }
+    /// <summary>True when <see cref="Before"/> reaches the start of the document.</summary>
+    public bool BeforeIsStart { get; set; }
+    /// <summary>Selected text (only sent for Ctrl+Alt hotkeys, max 1000 chars).</summary>
+    public string? Selection { get; set; }
+    /// <summary>Host process executable name, lower case (e.g. "notepad.exe").</summary>
+    public string App { get; set; } = "";
 }
 
 public sealed class KeyEventResponse
@@ -46,4 +55,10 @@ public sealed class KeyEventResponse
     public string? MarkedText { get; set; }
     public string ActiveLanguage { get; set; } = "my";
     public bool HasCandidates { get; set; }
+    /// <summary>When set, the DLL replaces exactly this text right before the caret with CommitText —
+    /// only after re-reading the document and verifying it is still there (otherwise nothing is inserted).</summary>
+    public string? ReplaceBefore { get; set; }
+    /// <summary>When set, the DLL replaces the current selection with CommitText, only if the selection
+    /// still equals this text.</summary>
+    public string? ExpectSelection { get; set; }
 }

@@ -1,0 +1,40 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace MBoard.Core;
+
+/// <summary>User toggles from the tray menu (%APPDATA%\MBoard\settings.json).</summary>
+public sealed class MBoardSettings
+{
+    [JsonPropertyName("suggestionsEnabled")] public bool SuggestionsEnabled { get; set; } = true;
+    [JsonPropertyName("autoTextReplacement")] public bool AutoTextReplacement { get; set; } = true;
+    [JsonPropertyName("learningEnabled")] public bool LearningEnabled { get; set; } = true;
+    [JsonPropertyName("checkForUpdates")] public bool CheckForUpdates { get; set; } = true;
+    /// <summary>Non-browser apps the user allowed for AI Rewrite (browsers are asked once per session).</summary>
+    [JsonPropertyName("rewriteConfirmedApps")] public List<string> RewriteConfirmedApps { get; set; } = new();
+    [JsonPropertyName("skippedUpdateVersion")] public string? SkippedUpdateVersion { get; set; }
+
+    private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
+
+    public static MBoardSettings Load(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                return JsonSerializer.Deserialize<MBoardSettings>(File.ReadAllText(path), Options) ?? new MBoardSettings();
+        }
+        catch { }
+        return new MBoardSettings();
+    }
+
+    public void Save(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, JsonSerializer.Serialize(this, Options), new UTF8Encoding(false));
+        }
+        catch { }
+    }
+}

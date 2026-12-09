@@ -62,11 +62,19 @@ public:
 
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
         _svc->FillCaretRect(ec, _ctx, _req);
+        // Ctrl+Alt hotkeys (Rewrite / undo) and server pokes (Auto Grammar) need the whole paragraph.
+        bool wide = (_req.ctrl && _req.alt) || _req.vkCode == MBOARD_VK_CANDIDATE_CLICK;
+        _svc->FillTextContext(ec, _ctx, _req, wide);
         response = IpcClient::Send(_req);
         if (!response.ok) return S_OK;
-        if (!response.commitText.empty() || !response.markedText.empty() || _svc->HasComposition())
-            _svc->ApplyEdit(ec, _ctx, response.commitText, response.markedText, response.handled);
+        if (NeedsEdit(response, _svc->HasComposition()))
+            _svc->ApplyEdit(ec, _ctx, response);
         return S_OK;
+    }
+
+    static bool NeedsEdit(const IpcKeyResponse& r, bool hasComposition) {
+        return !r.commitText.empty() || !r.markedText.empty() || !r.replaceBefore.empty() ||
+               !r.expectSelection.empty() || hasComposition;
     }
 
     IpcKeyResponse response;
@@ -78,18 +86,16 @@ private:
 // Asynchronous fallback used when the app refuses a synchronous lock.
 class ApplyEditSession : public EditSessionBase {
 public:
-    ApplyEditSession(MBoardTextService* svc, ITfContext* ctx, std::wstring commit, std::wstring marked, bool handled)
-        : EditSessionBase(svc, ctx), _commit(std::move(commit)), _marked(std::move(marked)), _handled(handled) {}
+    ApplyEditSession(MBoardTextService* svc, ITfContext* ctx, IpcKeyResponse resp)
+        : EditSessionBase(svc, ctx), _resp(std::move(resp)) {}
 
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
-        _svc->ApplyEdit(ec, _ctx, _commit, _marked, _handled);
+        _svc->ApplyEdit(ec, _ctx, _resp);
         return S_OK;
     }
 
 private:
-    std::wstring _commit;
-    std::wstring _marked;
-    bool _handled;
+    IpcKeyResponse _resp;
 };
 
 // Ends a composition we already handed off (focus change / deactivation). Owns one reference to it.
@@ -237,6 +243,8 @@ STDMETHODIMP MBoardTextService::Deactivate() {
 bool MBoardTextService::WantsKey(WPARAM vk) const {
     if (IsModifierKey(vk)) return false;              // never let Shift alone touch the composition
     if (vk == MBOARD_VK_CANDIDATE_CLICK) return true;   // popup mouse click poke from the server
+    if (KeyDown(VK_CONTROL) && KeyDown(VK_MENU) && (vk == 'R' || vk == 'Z') && !IpcClient::ServerLikelyDown())
+        return true;                                    // Ctrl+Alt+R AI Rewrite, Ctrl+Alt+Z undo
     if (KeyDown(VK_CONTROL) || KeyDown(VK_MENU))
         return _composition != nullptr;                 // commit before Ctrl+C / Alt+Tab …, otherwise hands off
     if (IpcClient::ServerLikelyDown())
@@ -252,6 +260,7 @@ IpcKeyRequest MBoardTextService::BuildRequest(WPARAM vk) const {
     req.ctrl = KeyDown(VK_CONTROL);
     req.alt = KeyDown(VK_MENU);
     req.capsLock = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
+    req.app = IpcClient::HostAppName();
     return req;
 }
 
@@ -300,8 +309,8 @@ STDMETHODIMP MBoardTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         // No synchronous document lock: use the window caret, then apply asynchronously.
         FillCaretFromGuiThread(req);
         resp = IpcClient::Send(req);
-        if (resp.ok && pic && (!resp.commitText.empty() || !resp.markedText.empty() || _composition)) {
-            auto* apply = new ApplyEditSession(this, pic, resp.commitText, resp.markedText, resp.handled);
+        if (resp.ok && pic && KeyEditSession::NeedsEdit(resp, _composition != nullptr)) {
+            auto* apply = new ApplyEditSession(this, pic, resp);
             HRESULT hrSession = S_OK;
             pic->RequestEditSession(_clientId, apply, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
             apply->Release();
@@ -427,8 +436,110 @@ void MBoardTextService::ClearMarkedAttribute(TfEditCookie ec, ITfContext* pic, I
     SetMarkedAttribute(ec, pic, range, false);
 }
 
-void MBoardTextService::ApplyEdit(TfEditCookie ec, ITfContext* pic, const std::wstring& commitText,
-                                  const std::wstring& markedText, bool handled) {
+void MBoardTextService::ApplyEdit(TfEditCookie ec, ITfContext* pic, const IpcKeyResponse& resp) {
+    if (!resp.replaceBefore.empty() || !resp.expectSelection.empty()) {
+        // Replacing existing text (typo fix, text replacement, arithmetic, Rewrite, Auto Grammar, undo):
+        // finish any composition first, then change the document only if it still holds the expected text.
+        if (_composition) EndCompositionKeepingText(ec);
+        ApplyVerifiedReplace(ec, pic, resp);
+        return;
+    }
+    ApplyCommitAndMarked(ec, pic, resp.commitText, resp.markedText, resp.handled);
+}
+
+namespace {
+
+// Reads up to maxChars of a range's text.
+bool ReadRangeText(TfEditCookie ec, ITfRange* range, ULONG maxChars, std::wstring& out) {
+    out.assign(maxChars, L'\0');
+    ULONG got = 0;
+    if (FAILED(range->GetText(ec, 0, out.data(), maxChars, &got))) {
+        out.clear();
+        return false;
+    }
+    out.resize(got);
+    return true;
+}
+
+void SelectEnd(TfEditCookie ec, ITfContext* pic, ITfRange* range) {
+    range->Collapse(ec, TF_ANCHOR_END);
+    TF_SELECTION sel = {};
+    sel.range = range;
+    sel.style.ase = TF_AE_NONE;
+    pic->SetSelection(ec, 1, &sel);
+}
+
+} // namespace
+
+bool MBoardTextService::ApplyVerifiedReplace(TfEditCookie ec, ITfContext* pic, const IpcKeyResponse& resp) {
+    TF_SELECTION sel = {};
+    ULONG fetched = 0;
+    if (FAILED(pic->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) || fetched != 1 || !sel.range) return false;
+    bool done = false;
+    if (!resp.expectSelection.empty()) {
+        std::wstring current;
+        if (ReadRangeText(ec, sel.range, (ULONG)resp.expectSelection.size() + 1, current) && current == resp.expectSelection) {
+            done = SUCCEEDED(sel.range->SetText(ec, 0, resp.commitText.c_str(), (LONG)resp.commitText.size()));
+            if (done) SelectEnd(ec, pic, sel.range);
+        }
+    } else {
+        BOOL empty = FALSE;
+        ITfRange* span = nullptr;
+        if (SUCCEEDED(sel.range->IsEmpty(ec, &empty)) && empty && SUCCEEDED(sel.range->Clone(&span)) && span) {
+            LONG want = (LONG)resp.replaceBefore.size();
+            LONG shifted = 0;
+            std::wstring current;
+            if (SUCCEEDED(span->ShiftStart(ec, -want, &shifted, nullptr)) && shifted == -want &&
+                ReadRangeText(ec, span, (ULONG)want, current) && current == resp.replaceBefore) {
+                done = SUCCEEDED(span->SetText(ec, 0, resp.commitText.c_str(), (LONG)resp.commitText.size()));
+                if (done) SelectEnd(ec, pic, span);
+            }
+            span->Release();
+        }
+    }
+    sel.range->Release();
+    return done; // when the text changed meanwhile nothing is inserted (never a blind insert)
+}
+
+void MBoardTextService::FillTextContext(TfEditCookie ec, ITfContext* pic, IpcKeyRequest& req, bool wide) {
+    ITfRange* anchor = nullptr;
+    ITfRange* selection = nullptr;
+    if (_composition) {
+        _composition->GetRange(&anchor);
+    } else {
+        TF_SELECTION sel = {};
+        ULONG fetched = 0;
+        if (SUCCEEDED(pic->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched == 1 && sel.range) {
+            selection = sel.range; // owned
+            selection->Clone(&anchor);
+        }
+    }
+    if (anchor) {
+        const LONG maxChars = wide ? 1000 : 64;
+        anchor->Collapse(ec, TF_ANCHOR_START);
+        LONG shifted = 0;
+        if (SUCCEEDED(anchor->ShiftStart(ec, -maxChars, &shifted, nullptr))) {
+            std::wstring text;
+            if (ReadRangeText(ec, anchor, (ULONG)maxChars, text)) {
+                req.hasBefore = true;
+                req.before = std::move(text);
+                req.beforeIsStart = shifted > -maxChars;
+            }
+        }
+        anchor->Release();
+    }
+    if (selection) {
+        BOOL empty = TRUE;
+        if (wide && SUCCEEDED(selection->IsEmpty(ec, &empty)) && !empty) {
+            std::wstring text;
+            if (ReadRangeText(ec, selection, 1001, text)) req.selection = std::move(text);
+        }
+        selection->Release();
+    }
+}
+
+void MBoardTextService::ApplyCommitAndMarked(TfEditCookie ec, ITfContext* pic, const std::wstring& commitText,
+                                             const std::wstring& markedText, bool handled) {
     // 1. Commit text: replaces the current composition (or is inserted at the caret).
     if (!commitText.empty()) {
         if (_composition) {

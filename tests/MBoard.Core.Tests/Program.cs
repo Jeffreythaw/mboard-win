@@ -242,6 +242,287 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     try { Directory.Delete(tmp, true); } catch { }
 }
 
+// ---------------- v0.6 Mac-parity features
+
+// Completions: typos / contractions / joined phrases / work vocab
+{
+    var fixes = Completions.EnglishCorrections("teh", known: false, out _);
+    Check("typo teh -> the (replace)", fixes.Count > 0 && fixes[0].Title == "the" && fixes[0].Kind == CandidateKind.Replace && fixes[0].Replace == "teh");
+    var c1 = Completions.EnglishCorrections("dont", known: false, out _);
+    Check("contraction dont -> don't", c1.Any(x => x.Title == "don't"));
+    Completions.EnglishCorrections("ill", known: false, out var sec);
+    Check("ambiguous ill -> secondary I'll", sec is SuggestionItem s1 && s1.Title == "I'll");
+    var j = Completions.JoinedPhrase("seeyou");
+    Check("joined seeyou -> see you", j is SuggestionItem jj && jj.Title == "see you");
+    Check("Teh keeps case -> The", Completions.EnglishCorrections("Teh", false, out _).FirstOrDefault().Title == "The");
+    var work = Completions.RankedWorkEnglish("comm");
+    Check($"work vocab comm -> [{string.Join(", ", work.Take(3))}]", work.Contains("commissioning"));
+    var conv = Completions.ConversationalMatches("ကျေး");
+    Check($"conversational ကျေး first -> {conv.FirstOrDefault()}", conv.Count > 0 && conv[0].StartsWith("ကျေး"));
+}
+
+// LearnedWords: thresholds, picks, decay, context
+{
+    var lw = new LearnedWords();
+    var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+    lw.Record("zorblat", WordLanguage.English, typed: true, at: t0);
+    lw.Record("zorblat", WordLanguage.English, typed: true, at: t0);
+    Check("EN typed x2 (not preferred) hidden", !lw.GetRanking(WordLanguage.English, at: t0).Words.Contains("zorblat"));
+    lw.Record("zorblat", WordLanguage.English, typed: true, at: t0);
+    Check("EN typed x3 shown", lw.GetRanking(WordLanguage.English, at: t0).Words.Contains("zorblat"));
+    lw.Record("ပန်းသီးဖျော်ရည်", WordLanguage.Burmese, typed: true, at: t0);
+    Check("MM typed x1 hidden", !lw.GetRanking(WordLanguage.Burmese, at: t0).Words.Contains("ပန်းသီးဖျော်ရည်"));
+    lw.Record("ပန်းသီးဖျော်ရည်", WordLanguage.Burmese, typed: true, at: t0);
+    Check("MM typed x2 shown", lw.GetRanking(WordLanguage.Burmese, at: t0).Words.Contains("ပန်းသီးဖျော်ရည်"));
+    lw.Record("quux", WordLanguage.English, at: t0);
+    Check("pick shown immediately", lw.GetRanking(WordLanguage.English, at: t0).Words.Contains("quux"));
+    Check("pick decays after 120 days", !lw.GetRanking(WordLanguage.English, at: t0.AddDays(120)).Words.Contains("quux"));
+    lw.Record("teh", WordLanguage.English, typed: true, at: t0);
+    Check("typo never learned from typing", !lw.Contains("teh", WordLanguage.English));
+    var ctx = new LearnedWords();
+    ctx.Record("alpha", WordLanguage.English, at: t0);
+    ctx.Record("alpha", WordLanguage.English, at: t0);
+    ctx.Record("beta", WordLanguage.English, previous: "gamma", at: t0);
+    var r = ctx.GetRanking(WordLanguage.English, previous: "gamma", at: t0).Words;
+    Check($"context ranks beta first after gamma -> [{string.Join(",", r)}]", r.FirstOrDefault() == "beta");
+    var json = ctx.Serialize();
+    var path = Path.Combine(Path.GetTempPath(), "mboard-lw-" + Guid.NewGuid().ToString("N") + ".json");
+    File.WriteAllText(path, json);
+    Check("learned words round-trip", LearnedWords.Load(path).Contains("beta", WordLanguage.English));
+    File.Delete(path);
+
+    var bucket = new Dictionary<string, int> { ["a"] = 40, ["b"] = 24, ["c"] = 1 };
+    BigramStore.SoftDecayIfNeeded(bucket);
+    Check("bigram soft decay halves at 64", bucket["a"] == 20 && bucket["b"] == 12 && bucket["c"] == 1);
+    var bs = new BigramStore();
+    for (int i = 0; i < 60; i++) bs.Record("x", "y");
+    Check("bigram pair cap 48", bs.Map["x"]["y"] <= BigramStore.MaxCountPerPair);
+    var se = new SuggestionEngine();
+    var tri = se.SuggestNextWord("forward", isBurmese: false, beforePrevious: "looking").Select(x => x.Title).ToList();
+    Check($"trigram looking forward -> {tri.FirstOrDefault()}", tri.FirstOrDefault() == "to");
+    var mmTri = se.SuggestNextWord("ပြေ", isBurmese: true, beforePrevious: "အဆင်").Select(x => x.Title).ToList();
+    Check($"MM trigram အဆင် ပြေ -> {mmTri.FirstOrDefault()}", mmTri.FirstOrDefault() == "ပါတယ်");
+}
+
+// Arithmetic
+{
+    string? Ans(string s, bool start = true) => ArithmeticSuggestion.TryCreate(s, start)?.Answer;
+    Check("12+7= -> 19", Ans("12+7=") == "19");
+    Check("total 3 * 4= -> 12", Ans("total 3 * 4=") == "12");
+    Check("10/4= -> 2.5", Ans("10/4=") == "2.5");
+    Check($"1/3= -> {Ans("1/3=")}", Ans("1/3=") == "0.333333333333");
+    Check("၁၂+၇= -> ၁၉", Ans("၁၂+၇=") == "၁၉");
+    Check("5-8= -> -3", Ans("5-8=") == "-3");
+    Check("1+2+3= -> none", Ans("1+2+3=") is null);
+    Check("abc12+7= -> none", Ans("abc12+7=") is null);
+    Check("1/0= -> none", Ans("1/0=") is null);
+    var rows = ArithmeticSuggestion.TryCreate("12+7=", true)!.Candidates();
+    Check("arithmetic rows (append, replace)", rows[0].Suffix == "19" && rows[1].Kind == CandidateKind.Replace && rows[1].Replace == "12+7=");
+}
+
+// Text replacements
+{
+    var tr = new TextReplacements(new[] { new TextReplacements.Entry("omw", "On my way!"), new TextReplacements.Entry("brb", "Be right back") });
+    Check("replacement after space", tr.Matches("ok omw").FirstOrDefault().Replacement == "On my way!");
+    Check("replacement case-insensitive", tr.Matches("OMW").Count == 1);
+    Check("replacement needs boundary", tr.Matches("xomw").Count == 0);
+}
+
+// Rewrite privacy pipeline
+{
+    var m = RewriteMasking.Mask("meet 5 people at 3:30 pm tomorrow");
+    Check($"mask -> {m.Masked}", m.Masked == "meet {N1} people at {T1} tomorrow");
+    Check("unmask EN", RewriteMasking.Unmask("Meet {N1} people at {T1} tomorrow.", m.Map, true) == "Meet 5 people at 3:30 pm tomorrow.");
+    Check("unmask MM digits", RewriteMasking.Unmask("{N1}", RewriteMasking.Mask("၅").Map, false) == "၅");
+    Check("bidirectional rejects dropped number", !RewriteMasking.IsAcceptableVariant("Meet people at {T1}", m.Masked));
+    Check("bidirectional rejects invented id", !RewriteMasking.IsAcceptableVariant("{N1} {N2} {T1}", m.Masked));
+    Check("block @handle", RewriteMasking.BlockReason("ping @john") == RewriteBlockReason.HandleOrUrl);
+    Check("block URL", RewriteMasking.BlockReason("see example.com/private") == RewriteBlockReason.HandleOrUrl);
+    Check("block Windows path", RewriteMasking.BlockReason(@"open C:\Users\me\x.txt") == RewriteBlockReason.Path);
+    Check("block card (Luhn)", RewriteMasking.BlockReason("card 4111 1111 1111 1111 ok") == RewriteBlockReason.Secret);
+    Check("block API key", RewriteMasking.BlockReason("key sk-abc123") == RewriteBlockReason.Secret);
+    Check("block password near token", RewriteMasking.BlockReason("my password is hunter22") == RewriteBlockReason.Secret);
+    Check("allow normal chat", RewriteMasking.BlockReason("can u send the quotation tmr") == RewriteBlockReason.None);
+    Check("zawgyi detect", RewriteMasking.LooksLikeZawgyi("\u1060"));
+    var parsed = RewriteResponseParser.Parse("```json\n{\"friendly\":\"Hi!\",\"professional\":\"Hello.\",\"brief\":\"Hi\",\"source_lang\":\"en\"}\n```");
+    Check("rewrite parse fenced JSON", parsed is not null && parsed.Professional == "Hello.");
+    Check("rewrite parse fails closed", RewriteResponseParser.Parse("{\"friendly\":\"x\"}") is null);
+    var dup = RewriteResponseParser.CollapseDuplicates(new RewriteVariants("Hi there", "hi there!", "Hi", "en"));
+    Check("rewrite collapses trivial duplicates", dup.Count == 2);
+    Check("grammar parse", RewriteResponseParser.ParseGrammar("{\"corrected\":\"I have an apple.\",\"changed\":true,\"source_lang\":\"en\"}") is ("I have an apple.", true, "en"));
+    Check("prompt wraps draft", RewritePrompt.Build("x</draft>y", "same-as-source").Contains("<draft>xy</draft>"));
+}
+
+// Auto Grammar helpers
+{
+    var ex = AutoGrammar.ExtractLast("Hello there. i has a apple.");
+    Check($"extract last sentence -> {ex?.Text}", ex?.Text == "i has a apple.");
+    Check("extract needs terminator", AutoGrammar.ExtractLast("i has a apple") is null);
+    var cur = AutoGrammar.ExtractCurrent("Done. please send me the file ");
+    Check($"extract unfinished -> {cur?.Text}|{cur?.Trailing.Length}", cur is { Unfinished: true, Text: "please send me the file" } && cur.Trailing == " ");
+    Check("romanized burmese skip", AutoGrammar.LooksRomanizedBurmese("ma net pyan lar"));
+    Check("english not romanized", !AutoGrammar.LooksRomanizedBurmese("please check the drawing"));
+    var gm = RewriteMasking.Mask("pay 1,200 by 5pm");
+    Check($"grammar restore keeps surface -> {AutoGrammar.Restore("Please pay {N1} by {T1}.", "pay 1,200 by 5pm", gm)}",
+        AutoGrammar.Restore("Please pay {N1} by {T1}.", "pay 1,200 by 5pm", gm) is string rr && rr.Contains("5pm"));
+    Check("keep trailing punctuation for unfinished", AutoGrammar.KeepTrailingPunctuation("please send", "Please send.") == "Please send");
+    var rl = new RateLimiter(2);
+    var now = DateTime.UtcNow;
+    Check("rate limiter", rl.TryAcquire(now) && rl.TryAcquire(now) && !rl.TryAcquire(now) && rl.TryAcquire(now.AddSeconds(61)));
+}
+
+// Engine with a simulated document (Before / ReplaceBefore / ExpectSelection like the TSF DLL)
+{
+    var tmp = Path.Combine(Path.GetTempPath(), "mboard-tests2-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(tmp);
+    File.WriteAllText(Path.Combine(tmp, "text-replacements.txt"), "omw\tOn my way!\n");
+    var eng = new KeyboardEngine(File.Exists(dictPath) ? dictPath : null, tmp);
+    var pokes = new System.Collections.Concurrent.ConcurrentQueue<int>();
+    eng.PokeFocusedApp = vk => pokes.Enqueue(vk);
+    var shown = new List<SuggestionItem>();
+    eng.CandidatesUpdated += (items, _, _, _, _) => { lock (shown) { shown.Clear(); shown.AddRange(items); } };
+    List<SuggestionItem> Shown() { lock (shown) return shown.ToList(); }
+
+    string doc = "", marked = "", selection = "";
+    KeyEventResponse Key(int vk, bool shift = false, bool ctrl = false, bool alt = false)
+    {
+        bool wide = (ctrl && alt) || vk == IpcProtocol.VK_CANDIDATE_CLICK;
+        int n = wide ? 1000 : 64;
+        var before = doc.Length > n ? doc[^n..] : doc;
+        var r = eng.HandleRequest(new KeyEventRequest
+        {
+            VkCode = vk, Shift = shift, Ctrl = ctrl, Alt = alt, App = "notepad.exe",
+            Before = before, BeforeIsStart = before.Length == doc.Length,
+            Selection = wide && selection.Length > 0 ? selection : null,
+        });
+        var commit = r.CommitText ?? "";
+        if (r.ReplaceBefore is string rb)
+        {
+            if (marked.Length > 0) { doc += marked; marked = ""; }
+            if (doc.EndsWith(rb, StringComparison.Ordinal)) doc = doc[..^rb.Length] + commit;
+        }
+        else if (r.ExpectSelection is string es)
+        {
+            if (selection == es) { doc = doc[..^selection.Length] + commit; selection = ""; }
+        }
+        else doc += commit;
+        marked = r.MarkedText ?? "";
+        if (!r.Handled && !ctrl && !alt)
+        {
+            if (r.ActiveLanguage == "en" && vk >= 'A' && vk <= 'Z') doc += shift ? (char)vk : char.ToLowerInvariant((char)vk);
+            else if (vk == 0x20) doc += " ";
+            else if (vk == 0x08 && doc.Length > 0) doc = doc[..^1];
+            else if (r.ActiveLanguage == "en" && charToVk.FirstOrDefault(kv => kv.Value == (vk, shift)).Key is char pc && pc != '\0' && !char.IsLetter(pc)) doc += pc;
+        }
+        return r;
+    }
+    void Type(string text) { foreach (char ch in text) { if (ch == ' ') Key(0x20); else { var (vk, sh) = charToVk[ch]; Key(vk, sh); } } }
+
+    Key(0x20, shift: true); // EN mode
+    Type("teh");
+    var rows = Shown();
+    Check($"EN typo row offered -> {rows.FirstOrDefault().Title}", rows.Any(x => x.Title == "the" && x.Kind == CandidateKind.Replace));
+    while (Shown().FirstOrDefault().Title != "the" && Shown().Count > 0) Key(0x28); // ensure 'the' (first) selected via Tab below
+    var idx = Shown().FindIndex(x => x.Title == "the");
+    for (int i = 0; i < idx; i++) Key(0x28);
+    Key(idx > 0 ? 0x0D : 0x09);
+    Check($"EN Tab replaces typo -> '{doc}'", doc == "the");
+    doc = ""; Key(0x20); doc = "";
+
+    Type("omw");
+    Key(0x20);
+    Check($"text replacement expands on Space -> '{doc}'", doc == "On my way! ");
+    Key(0x08);
+    Check($"Backspace undoes expansion -> '{doc}'", doc == "omw");
+    Key(0x20);
+    Check($"kept shortcut not re-expanded -> '{doc}'", doc == "omw ");
+    doc = "";
+
+    Type("12+7=");
+    var math = Shown();
+    Check($"arithmetic rows after '=' -> {math.FirstOrDefault().Title}", math.Count == 2 && math[0].Title == "12+7=19");
+    Key(0x09);
+    Check($"Tab appends answer -> '{doc}'", doc == "12+7=19");
+    doc = "";
+    Type("3*4=");
+    Key(0x28); Key(0x28); Key(0x0D);
+    Check($"replace row swaps expression -> '{doc}'", doc == "12");
+    doc = "";
+
+    // Learning: English work word picked once is learned; next time first
+    Type("invoic");
+    Key(0x09);
+    Check($"EN completion -> '{doc}'", doc == "invoice");
+    eng.Flush();
+    Check("learned-words.json written", File.Exists(Path.Combine(tmp, "learned-words.json")));
+    doc = "";
+
+    // AI Rewrite (simulated model)
+    Key(0x20);
+    doc = "";
+    string? lastPrompt = null;
+    eng.GenerateOverride = (prompt, ct) =>
+    {
+        lastPrompt = prompt;
+        return Task.FromResult<(string?, AISuggester.AIFailure)>(
+            ("{\"friendly\":\"Can you send the quotation for {N1} units tomorrow?\",\"professional\":\"Could you please send the quotation for {N1} units tomorrow?\",\"brief\":\"Send quotation for {N1} units tomorrow?\",\"source_lang\":\"en\"}", AISuggester.AIFailure.None));
+    };
+    doc = "Hi team\ncan u send quotation for 25 units tmr ";
+    Key('R', ctrl: true, alt: true);
+    var confirm = Shown();
+    Check($"rewrite asks to confirm app -> {confirm.FirstOrDefault().Title}", confirm.Count > 0 && confirm[0].ActionId == "confirm-app");
+    Key(0x09); // confirm
+    for (int w = 0; w < 50 && !Shown().Any(x => x.Kind == CandidateKind.RewriteVariant); w++) Thread.Sleep(20);
+    var variants = Shown();
+    Check($"rewrite shows variants -> {variants.Count}", variants.Count == 3 && variants[1].Label == "Professional");
+    Check("prompt masked the number (25 never sent)", lastPrompt is not null && !lastPrompt.Contains("25") && lastPrompt.Contains("{N1}"));
+    Key(0x28); Key(0x0D); // Professional
+    Check($"rewrite replaces draft only -> '{doc}'", doc == "Hi team\nCould you please send the quotation for 25 units tomorrow? ");
+    Key('Z', ctrl: true, alt: true);
+    Check($"Ctrl+Alt+Z undoes rewrite -> '{doc}'", doc == "Hi team\ncan u send quotation for 25 units tmr ");
+    Key('R', ctrl: true, alt: true);
+    for (int w = 0; w < 50 && !Shown().Any(x => x.Kind == CandidateKind.RewriteVariant); w++) Thread.Sleep(20);
+    Check("app confirmed once (no second prompt)", Shown().Any(x => x.Kind == CandidateKind.RewriteVariant));
+    Key(0x1B);
+    doc = "card 4111 1111 1111 1111";
+    Key('R', ctrl: true, alt: true);
+    Check($"rewrite refuses secrets -> {Shown().FirstOrDefault().Title}", Shown().FirstOrDefault().Title?.Contains("secret") == true);
+    Key(0x1B);
+    selection = "pls chk";
+    doc = "note: pls chk";
+    eng.GenerateOverride = (p, ct) => Task.FromResult<(string?, AISuggester.AIFailure)>(("{\"friendly\":\"Please check!\",\"professional\":\"Please check.\",\"brief\":\"Check pls\",\"source_lang\":\"en\"}", AISuggester.AIFailure.None));
+    Key('R', ctrl: true, alt: true);
+    for (int w = 0; w < 50 && !Shown().Any(x => x.Kind == CandidateKind.RewriteVariant); w++) Thread.Sleep(20);
+    Key(0x09);
+    Check($"rewrite replaces selection -> '{doc}'", doc == "note: Please check!");
+    selection = "";
+
+    // Auto Grammar (opt-in): idle → poke → read → AI → poke → verified replace
+    var cfgPath = Path.Combine(tmp, "rewrite-config.json");
+    var gcfg = RewriteConfig.Load(cfgPath);
+    gcfg.AutoGrammarEnabled = true;
+    gcfg.AutoGrammarAllowedApps = new List<string> { "notepad.exe" };
+    gcfg.AutoGrammarIdleMs = 500;
+    gcfg.Save(cfgPath);
+    File.SetLastWriteTimeUtc(cfgPath, DateTime.UtcNow.AddSeconds(5));
+    eng.GenerateOverride = (p, ct) => Task.FromResult<(string?, AISuggester.AIFailure)>(("{\"corrected\":\"I have an apple.\",\"changed\":true,\"source_lang\":\"en\"}", AISuggester.AIFailure.None));
+    doc = "";
+    while (pokes.TryDequeue(out _)) { }
+    Type("i has a apple.");
+    bool applied = false;
+    for (int w = 0; w < 100 && !applied; w++)
+    {
+        Thread.Sleep(30);
+        while (pokes.TryDequeue(out var vk)) Key(vk);
+        applied = doc == "I have an apple.";
+    }
+    Check($"auto grammar applied after idle -> '{doc}'", applied);
+    Key('Z', ctrl: true, alt: true);
+    Check($"Ctrl+Alt+Z undoes grammar -> '{doc}'", doc == "i has a apple.");
+
+    try { Directory.Delete(tmp, true); } catch { }
+}
+
 if (fails > 0)
 {
     Console.Error.WriteLine($"{fails} test(s) failed.");

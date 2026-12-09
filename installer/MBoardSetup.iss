@@ -3,7 +3,7 @@
 ; installs the Masterpiece Yay Chan Zin Burmese font, and configures optional auto-start.
 
 #ifndef AppVersion
-  #define AppVersion "0.5.0"
+  #define AppVersion "0.6.0"
 #endif
 
 #ifndef DistDir

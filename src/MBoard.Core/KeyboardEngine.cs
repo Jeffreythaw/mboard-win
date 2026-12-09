@@ -1,11 +1,15 @@
 namespace MBoard.Core;
 
 /// <summary>
-/// Platform-neutral MBoard key engine (ported behaviour from mboard-mac MBoardInputController):
-/// Burmese composition + suggestions, English observe-only suggestions, candidate navigation
-/// (Tab / Up / Down / Enter / Esc / mouse click) and debounced AI merge.
-/// All state is guarded by <see cref="_gate"/> because several pipe listeners and the AI task run concurrently.
+/// Platform-neutral MBoard key engine (behaviour ported from mboard-mac MBoardInputController,
+/// SmartSuggester, RewriteController and AutoGrammarController):
+/// Burmese composition + suggestions, English observe-only suggestions with typo / contraction fixes,
+/// personal learning, arithmetic, text replacements, AI Rewrite (Ctrl+Alt+R / undo Ctrl+Alt+Z),
+/// opt-in Auto Grammar and candidate navigation (Tab / Up / Down / Enter / Esc / mouse click).
+/// All state is guarded by <see cref="_gate"/> because several pipe listeners, timers and AI tasks run concurrently.
 /// Contract: every response's MarkedText is the full current composition.
+/// Text replacement in the document only ever happens through ReplaceBefore / ExpectSelection, which the
+/// TSF DLL re-verifies against the live document before it changes anything.
 /// </summary>
 public sealed class KeyboardEngine
 {
@@ -17,66 +21,205 @@ public sealed class KeyboardEngine
     private const int VK_UP = 0x26;
     private const int VK_DOWN = 0x28;
     private const int VK_OEM_7 = 0xDE; // ' "
+    private const int VK_OEM_PLUS = 0xBB;
+    private const int VK_R = 0x52;
+    private const int VK_Z = 0x5A;
 
     private readonly object _gate = new();
     private readonly BurmeseComposition _composition = new();
     private readonly SuggestionEngine _suggestions = new();
-    private readonly AISuggester _ai = new();
-    private readonly string _learnedEnglishPath;
+    private readonly AISuggester _ai;
+    private readonly string _dataDir;
+    private readonly string _settingsPath;
+    private readonly string _learnedPath;
+    private readonly string _bigramPath;
+    private readonly string _replacementsPath;
+    private readonly string _rewriteConfigPath;
+
+    private MBoardSettings _settings;
+    private TextReplacements _replacements = new();
+    private DateTime _replacementsStamp;
+    private RewriteConfig _rewriteConfig = new();
+    private DateTime _rewriteConfigStamp;
 
     private bool _isBurmese = true;
-    private bool _suggestionsEnabled = true;
     private string _committedPrefix = string.Empty;
     private string _englishWord = string.Empty;
     private string? _previousWord;
+    private string? _beforePreviousWord;
+    private string _app = "";
 
     private List<SuggestionItem> _currentCandidates = new();
     private int? _selectedIndex;
-    private SuggestionItem? _pendingClick;
     private int _lastCaretX;
     private int _lastCaretY;
     private int _lastCaretHeight = 20;
     private long _generation;
     private CancellationTokenSource? _aiCts;
-    private DateTime _lastLearnedSave = DateTime.MinValue;
+
+    // Server-injected VK_F24 "pokes": a popup click, or an Auto Grammar read / apply step.
+    private SuggestionItem? _pendingClick;
+    private enum Poke { None, GrammarRead, GrammarApply }
+    private Poke _pendingPoke;
+
+    // Undo for text-replacement auto expansion (Backspace right after) and for Rewrite / Grammar (Ctrl+Alt+Z).
+    private (string Inserted, string Original)? _expansionUndo;
+    private string? _keptShortcutAt;
+    private (string Inserted, string Original)? _undoSlot;
+
+    // Rewrite session
+    private enum RewritePhase { Idle, AwaitConfirm, Pending, Showing }
+    private sealed record RewriteSnapshot(string Draft, string Trailing, bool IsSelection, string App);
+    private RewritePhase _rewritePhase;
+    private RewriteSnapshot? _rewriteSnapshot;
+    private CancellationTokenSource? _rewriteCts;
+    private readonly HashSet<string> _sessionConfirmedApps = new(StringComparer.OrdinalIgnoreCase);
+
+    // Auto Grammar
+    private long _grammarGen;
+    private Timer? _grammarTimer;
+    private RateLimiter _grammarLimiter = new(6);
+    private readonly RecentSentences _grammarRecent = new();
+    private (string Sentence, string Trailing, string Corrected, long Gen)? _grammarPending;
+
+    // Persistence
+    private Timer? _saveTimer;
+    private bool _dirty;
 
     public bool SuggestionsEnabled
     {
-        get { lock (_gate) return _suggestionsEnabled; }
+        get { lock (_gate) return _settings.SuggestionsEnabled; }
+        set { lock (_gate) { _settings.SuggestionsEnabled = value; SaveSettingsLocked(); if (!value) ClearCandidates(); } }
+    }
+
+    public bool AutoTextReplacement
+    {
+        get { lock (_gate) return _settings.AutoTextReplacement; }
+        set { lock (_gate) { _settings.AutoTextReplacement = value; SaveSettingsLocked(); } }
+    }
+
+    public bool LearningEnabled
+    {
+        get { lock (_gate) return _settings.LearningEnabled; }
+        set { lock (_gate) { _settings.LearningEnabled = value; SaveSettingsLocked(); } }
+    }
+
+    public bool AutoGrammarEnabled
+    {
+        get { lock (_gate) return RewriteCfg.AutoGrammarEnabled; }
         set
         {
             lock (_gate)
             {
-                _suggestionsEnabled = value;
-                if (!value) ClearCandidates();
+                var cfg = RewriteCfg;
+                cfg.AutoGrammarEnabled = value;
+                if (value && cfg.AutoGrammarAllowedApps.Count == 0) cfg.AutoGrammarAllowedApps.Add("*");
+                cfg.Save(_rewriteConfigPath);
+                _rewriteConfigStamp = File.Exists(_rewriteConfigPath) ? File.GetLastWriteTimeUtc(_rewriteConfigPath) : default;
+                if (!value) CancelGrammarLocked();
             }
         }
     }
 
-    public bool IsBurmese { get { lock (_gate) return _isBurmese; } }
+    public bool RewriteEnabled
+    {
+        get { lock (_gate) return RewriteCfg.RewriteEnabled; }
+        set
+        {
+            lock (_gate)
+            {
+                var cfg = RewriteCfg;
+                cfg.RewriteEnabled = value;
+                cfg.Save(_rewriteConfigPath);
+                _rewriteConfigStamp = File.Exists(_rewriteConfigPath) ? File.GetLastWriteTimeUtc(_rewriteConfigPath) : default;
+            }
+        }
+    }
 
+    public MBoardSettings Settings { get { lock (_gate) return _settings; } }
+    public bool IsBurmese { get { lock (_gate) return _isBurmese; } }
     public AISuggester AI => _ai;
+    public string DataDirectory => _dataDir;
+    public string TextReplacementsPath => _replacementsPath;
+    public string RewriteConfigPath => _rewriteConfigPath;
 
     /// <summary>Raised (outside the lock is NOT guaranteed) — handlers must marshal with BeginInvoke, never block.</summary>
     public event Action<bool>? LanguageChanged;
+    public event Action<IReadOnlyList<SuggestionItem>, int, int, int, int?>? CandidatesUpdated;
+    /// <summary>AI activity for the tray ✦ indicator: "rewriting", "grammar", "done", "failed" or null (idle).</summary>
+    public event Action<string?>? ActivityChanged;
+    /// <summary>The user picked a "Configure AI…" row.</summary>
+    public event Action? ConfigureAIRequested;
 
-    /// <summary>Injects a key into the focused app (SendInput on Windows) — used to deliver popup clicks.</summary>
+    /// <summary>Injects a key into the focused app (SendInput on Windows) — used for popup clicks and Auto Grammar.</summary>
     public Action<int>? PokeFocusedApp { get; set; }
 
-    /// <summary>Diagnostics sink (the server writes %APPDATA%\MBoard\server.log).</summary>
+    /// <summary>Test seam: replaces the AI request (prompt → raw model text).</summary>
+    public Func<string, CancellationToken, Task<(string? Text, AISuggester.AIFailure Failure)>>? GenerateOverride { get; set; }
+
+    private bool AIReady => GenerateOverride is not null || _ai.IsEnabled;
+
+    private Task<(string? Text, AISuggester.AIFailure Failure)> GenerateAsync(string prompt, int maxTokens, double timeout,
+                                                                              double temperature, CancellationToken ct) =>
+        GenerateOverride is not null ? GenerateOverride(prompt, ct) : _ai.GenerateAsync(prompt, maxTokens, timeout, temperature, ct);
+
+    /// <summary>Diagnostics sink (the server writes %APPDATA%\MBoard\server.log). Never receives typed text.</summary>
     public Action<string>? Logger { get; set; }
 
     private void Log(string message) => Logger?.Invoke(message);
-    public event Action<IReadOnlyList<SuggestionItem>, int, int, int, int?>? CandidatesUpdated;
 
-    public KeyboardEngine(string? burmeseDictPath = null, string? dataDirectory = null)
+    public KeyboardEngine(string? burmeseDictPath = null, string? dataDirectory = null, AISuggester? ai = null)
     {
         if (!string.IsNullOrEmpty(burmeseDictPath))
             _suggestions.LoadBurmeseDictionary(burmeseDictPath);
 
-        var dataDir = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MBoard");
-        _learnedEnglishPath = Path.Combine(dataDir, "learned-english.txt");
-        LoadLearnedEnglish();
+        _dataDir = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MBoard");
+        _settingsPath = Path.Combine(_dataDir, "settings.json");
+        _learnedPath = Path.Combine(_dataDir, "learned-words.json");
+        _bigramPath = Path.Combine(_dataDir, "learned-bigrams.json");
+        _replacementsPath = Path.Combine(_dataDir, "text-replacements.txt");
+        _rewriteConfigPath = Path.Combine(_dataDir, "rewrite-config.json");
+        _ai = ai ?? new AISuggester(_dataDir);
+
+        _settings = MBoardSettings.Load(_settingsPath);
+        _suggestions.SetLearned(LearnedWords.Load(_learnedPath));
+        _suggestions.SetBigrams(BigramStore.Load(_bigramPath));
+        MigrateLegacyLearnedEnglish();
+        ReloadReplacementsIfChanged();
+        _ = RewriteCfg;
+    }
+
+    private RewriteConfig RewriteCfg
+    {
+        get
+        {
+            try
+            {
+                var stamp = File.Exists(_rewriteConfigPath) ? File.GetLastWriteTimeUtc(_rewriteConfigPath) : default;
+                if (stamp == default || stamp != _rewriteConfigStamp)
+                {
+                    _rewriteConfig = RewriteConfig.Load(_rewriteConfigPath);
+                    _rewriteConfigStamp = File.Exists(_rewriteConfigPath) ? File.GetLastWriteTimeUtc(_rewriteConfigPath) : default;
+                    _grammarLimiter.MaxPerMinute = _rewriteConfig.AutoGrammarMaxPerMinute;
+                }
+            }
+            catch { }
+            return _rewriteConfig;
+        }
+    }
+
+    private void ReloadReplacementsIfChanged()
+    {
+        try
+        {
+            var stamp = File.Exists(_replacementsPath) ? File.GetLastWriteTimeUtc(_replacementsPath) : default;
+            if (stamp == default || stamp != _replacementsStamp)
+            {
+                _replacements = TextReplacements.Load(_replacementsPath);
+                _replacementsStamp = File.Exists(_replacementsPath) ? File.GetLastWriteTimeUtc(_replacementsPath) : default;
+            }
+        }
+        catch { }
     }
 
     public void ToggleLanguage()
@@ -85,10 +228,10 @@ public sealed class KeyboardEngine
         {
             // Any open composition is left for the app to terminate (it commits via OnCompositionTerminated).
             _composition.Clear();
-            _committedPrefix = string.Empty;
-            _englishWord = string.Empty;
+            ResetWordState();
             _isBurmese = !_isBurmese;
             ClearCandidates();
+            CancelRewriteLocked();
         }
         LanguageChanged?.Invoke(IsBurmese);
     }
@@ -116,12 +259,31 @@ public sealed class KeyboardEngine
                 _lastCaretY = req.CaretY;
                 _lastCaretHeight = req.CaretHeight > 0 ? req.CaretHeight : 20;
             }
+            if (!string.IsNullOrEmpty(req.App)) _app = req.App.ToLowerInvariant();
             resp = HandleLocked(req, ref languageChanged);
             resp.ActiveLanguage = _isBurmese ? "my" : "en";
             resp.HasCandidates = _currentCandidates.Count > 0;
         }
         if (languageChanged) LanguageChanged?.Invoke(resp.ActiveLanguage == "my");
         return resp;
+    }
+
+    private void ResetWordState()
+    {
+        _committedPrefix = string.Empty;
+        _englishWord = string.Empty;
+    }
+
+    private void ShiftPrevious(string word)
+    {
+        _beforePreviousWord = _previousWord;
+        _previousWord = word;
+    }
+
+    private void ForgetPrevious()
+    {
+        _previousWord = null;
+        _beforePreviousWord = null;
     }
 
     private KeyEventResponse HandleLocked(KeyEventRequest req, ref bool languageChanged)
@@ -131,9 +293,16 @@ public sealed class KeyboardEngine
             // The DLL ends the composition itself and keeps its text in the document,
             // so never send it back as CommitText (that would type it twice): just forget our copy.
             _composition.Clear();
-            _committedPrefix = string.Empty;
-            _englishWord = string.Empty;
+            ResetWordState();
             _pendingClick = null;
+            _expansionUndo = null;
+            if (req.Action != "commit")
+            {
+                ForgetPrevious();
+                _undoSlot = null;
+                CancelRewriteLocked();
+                CancelGrammarLocked();
+            }
             ClearCandidates();
             return new KeyEventResponse { Handled = false, MarkedText = "" };
         }
@@ -143,34 +312,41 @@ public sealed class KeyboardEngine
         if (IpcProtocol.IsModifierKey(req.VkCode))
             return Unchanged(handled: false);
 
-        // Mouse click on the popup (server-injected VK_F24)
+        // Server poke (VK_F24): popup click or an Auto Grammar step.
         if (req.VkCode == IpcProtocol.VK_CANDIDATE_CLICK)
-        {
-            if (_pendingClick is SuggestionItem clicked)
-            {
-                _pendingClick = null;
-                return AcceptCandidate(clicked);
-            }
-            return Unchanged(handled: false);
-        }
+            return HandlePoke(req);
+
         _pendingClick = null;
+        _pendingPoke = Poke.None;
+        _grammarGen++;
+        _grammarTimer?.Dispose();
+        _grammarTimer = null;
+
+        // Ctrl+Alt+R: AI Rewrite.  Ctrl+Alt+Z: undo the last Rewrite / Auto Grammar replacement.
+        if (req.Ctrl && req.Alt && !req.Shift && req.VkCode == VK_R)
+            return StartRewrite(req);
+        if (req.Ctrl && req.Alt && !req.Shift && req.VkCode == VK_Z)
+            return UndoReplacement();
 
         // Shift + Space toggles MM / EN mode
         if (req.VkCode == VK_SPACE && req.Shift && !req.Ctrl && !req.Alt)
         {
             var pending = _composition.FinalizedText;
             _composition.Clear();
-            _committedPrefix = string.Empty;
-            _englishWord = string.Empty;
+            ResetWordState();
             _isBurmese = !_isBurmese;
             ClearCandidates();
+            CancelRewriteLocked();
             languageChanged = true;
             return new KeyEventResponse { Handled = true, CommitText = pending, MarkedText = "" };
         }
 
         // Ctrl / Alt shortcuts: commit whatever is composed and let the app handle the shortcut.
         if (req.Ctrl || req.Alt)
+        {
+            CancelRewriteLocked();
             return CommitAndPassThrough();
+        }
 
         // Candidate popup keyboard navigation (Up / Down / Tab / Enter / Esc)
         if (_currentCandidates.Count > 0)
@@ -190,21 +366,49 @@ public sealed class KeyboardEngine
                 return Unchanged(handled: true);
             }
             if (req.VkCode == VK_TAB && !req.Shift)
-            {
-                return AcceptCandidate(_currentCandidates[_selectedIndex ?? 0]);
-            }
+                return AcceptCandidate(_currentCandidates[_selectedIndex ?? 0], req);
             if (req.VkCode == VK_RETURN && _selectedIndex.HasValue)
-            {
-                return AcceptCandidate(_currentCandidates[_selectedIndex.Value]);
-            }
+                return AcceptCandidate(_currentCandidates[_selectedIndex.Value], req);
             if (req.VkCode == VK_ESCAPE)
             {
+                CancelRewriteLocked();
                 ClearCandidates();
                 return Unchanged(handled: true);
             }
         }
 
-        return _isBurmese ? HandleBurmese(req) : HandleEnglish(req);
+        // Any other key dismisses transient AI rows (rewrite variants, grammar suggestion, notices).
+        if (_rewritePhase != RewritePhase.Idle) CancelRewriteLocked();
+        if (_currentCandidates.Any(c => c.Kind is CandidateKind.Action or CandidateKind.RewriteVariant or CandidateKind.Grammar))
+            ClearCandidates();
+        _grammarPending = null;
+
+        var response = _isBurmese ? HandleBurmese(req) : HandleEnglish(req);
+        ArmGrammarTimer(req);
+        return response;
+    }
+
+    // ---------------- pokes (VK_F24)
+
+    private KeyEventResponse HandlePoke(KeyEventRequest req)
+    {
+        if (_pendingClick is SuggestionItem clicked)
+        {
+            _pendingClick = null;
+            return AcceptCandidate(clicked, req);
+        }
+        var poke = _pendingPoke;
+        _pendingPoke = Poke.None;
+        switch (poke)
+        {
+            case Poke.GrammarRead:
+                StartGrammarCheck(req);
+                return Unchanged(handled: true);
+            case Poke.GrammarApply:
+                return ApplyGrammar();
+            default:
+                return Unchanged(handled: false);
+        }
     }
 
     // ---------------- English mode: the app types the letters itself; we only observe for suggestions.
@@ -212,45 +416,79 @@ public sealed class KeyboardEngine
     private KeyEventResponse HandleEnglish(KeyEventRequest req)
     {
         int vk = req.VkCode;
+        bool hasContext = req.Before is not null;
+        if (hasContext) _englishWord = Completions.EnglishPrefix(req.Before!);
+
         if (vk == VK_BACK)
         {
+            if (TryUndoExpansion(req) is KeyEventResponse undo) return undo;
+            _keptShortcutAt = null;
             if (_englishWord.Length > 0)
             {
                 _englishWord = _englishWord[..^1];
-                RefreshEnglishCandidates();
+                var ctx = hasContext && req.Before!.Length > 0 ? req.Before[..^1] : null;
+                RefreshEnglishCandidates(ctx);
             }
             else
             {
-                _previousWord = null;
+                ForgetPrevious();
                 ClearCandidates();
             }
             return PassThrough();
         }
+        _expansionUndo = null;
+
         if (vk == VK_SPACE)
         {
+            if (TryAutoExpand(req) is KeyEventResponse expanded) return expanded;
             FinalizeEnglishWord();
             ShowNextWordCandidates(isBurmese: false);
             return PassThrough();
         }
-        if (vk >= 'A' && vk <= 'Z')
+        _keptShortcutAt = null;
+
+        char? typed = EnglishChar(req);
+        if (typed is char ch && (Completions.IsAsciiLetter(ch) || (ch == '\'' && _englishWord.Length > 0)))
         {
-            bool upper = req.Shift ^ req.CapsLock;
-            _englishWord += upper ? (char)vk : char.ToLowerInvariant((char)vk);
-            RefreshEnglishCandidates();
-            return PassThrough();
-        }
-        if (vk == VK_OEM_7 && !req.Shift && _englishWord.Length > 0)
-        {
-            _englishWord += '\'';
-            RefreshEnglishCandidates();
+            _englishWord += ch;
+            RefreshEnglishCandidates(hasContext ? req.Before + ch : null);
             return PassThrough();
         }
 
         // Anything else (Enter, punctuation, digits, arrows, Home/End …) ends the word.
         FinalizeEnglishWord();
-        _previousWord = null;
+        ForgetPrevious();
         ClearCandidates();
+        if (typed is char other && hasContext) ShowReplacementOrArithmetic(req.Before + other, req.BeforeIsStart);
         return PassThrough();
+    }
+
+    /// <summary>The character a US-layout key produces in English mode (letters, digits and common punctuation).</summary>
+    private static char? EnglishChar(KeyEventRequest req)
+    {
+        int vk = req.VkCode;
+        if (vk >= 'A' && vk <= 'Z')
+        {
+            bool upper = req.Shift ^ req.CapsLock;
+            return upper ? (char)vk : char.ToLowerInvariant((char)vk);
+        }
+        if (vk >= '0' && vk <= '9')
+            return req.Shift ? ")!@#$%^&*("[vk - '0'] : (char)vk;
+        if (vk >= 0x60 && vk <= 0x69) return (char)('0' + vk - 0x60); // numpad digits
+        return vk switch
+        {
+            VK_OEM_PLUS => req.Shift ? '+' : '=',
+            0xBD => req.Shift ? '_' : '-',
+            0xBA => req.Shift ? ':' : ';',
+            VK_OEM_7 => req.Shift ? '"' : '\'',
+            0xBC => req.Shift ? '<' : ',',
+            0xBE => req.Shift ? '>' : '.',
+            0xBF => req.Shift ? '?' : '/',
+            0xDB => req.Shift ? '{' : '[',
+            0xDD => req.Shift ? '}' : ']',
+            0x6A => '*', 0x6B => '+', 0x6D => '-', 0x6E => '.', 0x6F => '/',
+            _ => null,
+        };
     }
 
     private void FinalizeEnglishWord()
@@ -259,53 +497,118 @@ public sealed class KeyboardEngine
         _englishWord = string.Empty;
         if (word.Length >= 2)
         {
-            _suggestions.RecordBigram(_previousWord, word);
-            _suggestions.LearnEnglishWord(word);
-            _previousWord = word;
-            SaveLearnedEnglishThrottled();
+            if (_settings.LearningEnabled)
+            {
+                _suggestions.RecordBigram(_previousWord, word);
+                _suggestions.RecordWord(word, isBurmese: false, _previousWord, typed: true);
+                MarkDirty();
+            }
+            ShiftPrevious(word);
         }
     }
 
-    private void RefreshEnglishCandidates()
+    private void RefreshEnglishCandidates(string? contextBefore)
     {
-        if (!_suggestionsEnabled || _englishWord.Length < 2)
+        if (!_settings.SuggestionsEnabled)
         {
             ClearCandidates();
             return;
         }
-        _currentCandidates = _suggestions.SuggestEnglish(_englishWord, _previousWord, limit: 5);
-        _selectedIndex = null;
-        _generation++;
-        EmitCurrentCandidates();
+        var rows = new List<SuggestionItem>();
+        if (contextBefore is not null) rows.AddRange(ReplacementRows(contextBefore));
+        if (_englishWord.Length >= 2 || (_englishWord.Length == 1 && rows.Count > 0))
+        {
+            var seen = new HashSet<string>(rows.Select(r => r.Title), StringComparer.OrdinalIgnoreCase);
+            foreach (var s in _suggestions.SuggestEnglish(_englishWord, _previousWord, canReplace: contextBefore is not null, limit: 5))
+                if (rows.Count < 5 && seen.Add(s.Title)) rows.Add(s);
+        }
+        if (rows.Count == 0)
+        {
+            ClearCandidates();
+            return;
+        }
+        ShowCandidates(rows);
+        if (_englishWord.Length >= 3) ScheduleAIMerge(_englishWord, isBurmese: false);
+    }
+
+    private List<SuggestionItem> ReplacementRows(string before)
+    {
+        ReloadReplacementsIfChanged();
+        if (_keptShortcutAt == before) return new List<SuggestionItem>();
+        return _replacements.Matches(before)
+            .Select(m => SuggestionItem.ReplaceWith(m.Replacement, m.Input, "replace"))
+            .ToList();
+    }
+
+    private void ShowReplacementOrArithmetic(string before, bool atStart)
+    {
+        if (!_settings.SuggestionsEnabled) return;
+        if (before.EndsWith('=') && ArithmeticSuggestion.TryCreate(before, atStart) is ArithmeticSuggestion math)
+        {
+            ShowCandidates(math.Candidates());
+            return;
+        }
+        var rows = ReplacementRows(before);
+        if (rows.Count > 0) ShowCandidates(rows);
+    }
+
+    /// <summary>Space after a text-replacement shortcut expands it (one unambiguous match only).</summary>
+    private KeyEventResponse? TryAutoExpand(KeyEventRequest req)
+    {
+        if (!_settings.AutoTextReplacement || req.Before is null || _keptShortcutAt == req.Before) return null;
+        ReloadReplacementsIfChanged();
+        var matches = _replacements.Matches(req.Before);
+        if (matches.Count != 1) return null;
+        var (input, replacement) = matches[0];
+        _englishWord = string.Empty;
+        _expansionUndo = (replacement + " ", input);
+        ClearCandidates();
+        return new KeyEventResponse
+        {
+            Handled = true,
+            CommitText = replacement + " ",
+            ReplaceBefore = input,
+            MarkedText = _composition.FinalizedText,
+        };
+    }
+
+    /// <summary>Backspace right after an auto expansion restores the shortcut (and keeps it unexpanded).</summary>
+    private KeyEventResponse? TryUndoExpansion(KeyEventRequest req)
+    {
+        if (_expansionUndo is not (string inserted, string original)) return null;
+        _expansionUndo = null;
+        if (req.Before is null || !req.Before.EndsWith(inserted, StringComparison.Ordinal)) return null;
+        _keptShortcutAt = req.Before[..^inserted.Length] + original;
+        ClearCandidates();
+        return new KeyEventResponse { Handled = true, CommitText = original, ReplaceBefore = inserted, MarkedText = "" };
     }
 
     private void ShowNextWordCandidates(bool isBurmese)
     {
-        if (!_suggestionsEnabled || string.IsNullOrEmpty(_previousWord))
+        if (!_settings.SuggestionsEnabled || string.IsNullOrEmpty(_previousWord))
         {
             ClearCandidates();
             return;
         }
-        _currentCandidates = _suggestions.SuggestNextWord(_previousWord, isBurmese, limit: 5);
-        _selectedIndex = null;
-        _generation++;
-        EmitCurrentCandidates();
+        ShowCandidates(_suggestions.SuggestNextWord(_previousWord, isBurmese, _beforePreviousWord, limit: 5));
     }
 
     // ---------------- Burmese mode
 
     private KeyEventResponse HandleBurmese(KeyEventRequest req)
     {
+        _expansionUndo = null;
         if (req.VkCode == VK_BACK)
         {
             if (!_composition.IsEmpty)
             {
                 _composition.Backspace();
-                RefreshBurmeseCandidates();
+                RefreshBurmeseCandidates(req.Before);
                 return Unchanged(handled: true);
             }
             _committedPrefix = _committedPrefix.Length > 0 ? _committedPrefix[..^1] : string.Empty;
-            if (_committedPrefix.Length > 0) RefreshBurmeseCandidates(); else ClearCandidates();
+            var ctx = req.Before is { Length: > 0 } b ? b[..^1] : null;
+            if ((ctx ?? _committedPrefix).Length > 0) RefreshBurmeseCandidates(ctx); else ClearCandidates();
             return PassThrough();
         }
 
@@ -313,21 +616,27 @@ public sealed class KeyboardEngine
         {
             var pending = _composition.FinalizedText;
             _composition.Clear();
-            var word = _committedPrefix + pending;
+            var word = CurrentBurmeseWord(req.Before, pending);
             if (!string.IsNullOrEmpty(word))
             {
-                _suggestions.RecordBigram(_previousWord, word);
-                _previousWord = word;
+                if (_settings.LearningEnabled)
+                {
+                    _suggestions.RecordBigram(_previousWord, word);
+                    _suggestions.RecordWord(word, isBurmese: true, _previousWord, typed: true);
+                    MarkDirty();
+                }
+                ShiftPrevious(word);
             }
             _committedPrefix = string.Empty;
             ClearCandidates();
+            if (req.VkCode == VK_SPACE && !string.IsNullOrEmpty(word)) ShowNextWordCandidates(isBurmese: true);
             return new KeyEventResponse { Handled = false, CommitText = pending, MarkedText = "" };
         }
 
         var mapped = PyidaungsuKeyMap.Map(req.VkCode, req.Shift);
         if (mapped is null)
         {
-            _previousWord = null;
+            ForgetPrevious();
             return CommitAndPassThrough();
         }
 
@@ -342,12 +651,12 @@ public sealed class KeyboardEngine
                     _composition.Clear();
                 }
                 _composition.Append(mapped.Value.Value);
-                RefreshBurmeseCandidates();
+                RefreshBurmeseCandidates(req.Before is null ? null : req.Before + commit);
                 return new KeyEventResponse { Handled = true, CommitText = commit, MarkedText = _composition.FinalizedText };
 
             case KeyOutputKind.DesktopM:
                 _composition.AppendDesktopM();
-                RefreshBurmeseCandidates();
+                RefreshBurmeseCandidates(req.Before);
                 return Unchanged(handled: true);
 
             case KeyOutputKind.Literal:
@@ -355,24 +664,433 @@ public sealed class KeyboardEngine
                 _composition.Clear();
                 _committedPrefix = string.Empty;
                 ClearCandidates();
+                if (req.Before is not null) ShowReplacementOrArithmetic(req.Before + commit, req.BeforeIsStart);
                 return new KeyEventResponse { Handled = true, CommitText = commit, MarkedText = "" };
         }
 
         return Unchanged(handled: false);
     }
 
-    private KeyEventResponse AcceptCandidate(SuggestionItem chosen)
+    /// <summary>The unspaced Myanmar run ending at the caret (document text when the app shares it).</summary>
+    private string CurrentBurmeseWord(string? before, string pending)
     {
-        var commit = _composition.FinalizedText + chosen.Suffix;
+        if (before is null) return _committedPrefix + pending;
+        int i = before.Length;
+        while (i > 0 && before.Length - i < 48 && Completions.IsMyanmar(before[i - 1])) i--;
+        return before[i..] + pending;
+    }
+
+    private void RefreshBurmeseCandidates(string? before)
+    {
+        if (!_settings.SuggestionsEnabled)
+        {
+            ClearCandidates();
+            return;
+        }
+        var full = (before ?? _committedPrefix) + _composition.FinalizedText;
+        if (string.IsNullOrEmpty(full) || !Completions.IsMyanmar(full[^1]))
+        {
+            ClearCandidates();
+            return;
+        }
+        var word = CurrentBurmeseWord(before, _composition.FinalizedText);
+        ShowCandidates(_suggestions.SuggestBurmese(full, _previousWord, limit: 5));
+        if (word.Length > 0) ScheduleAIMerge(word, isBurmese: true);
+    }
+
+    // ---------------- accepting candidates
+
+    private KeyEventResponse AcceptCandidate(SuggestionItem chosen, KeyEventRequest req)
+    {
+        switch (chosen.Kind)
+        {
+            case CandidateKind.Action:
+                return RunAction(chosen.ActionId ?? "dismiss", req);
+            case CandidateKind.RewriteVariant:
+                return InsertRewriteVariant(chosen);
+            case CandidateKind.Grammar:
+                return ApplyGrammar();
+        }
+
+        var pending = _composition.FinalizedText;
         _composition.Clear();
-        _committedPrefix = string.Empty;
-        _englishWord = string.Empty;
-        _suggestions.RecordBigram(_previousWord, chosen.Title);
-        if (!_isBurmese) _suggestions.LearnEnglishWord(chosen.Title);
-        _previousWord = chosen.Title;
+        ResetWordState();
         ClearCandidates();
+
+        if (chosen.Kind == CandidateKind.Replace && chosen.Replace is string input)
+        {
+            if (!_isBurmese && LooksLikeWord(chosen.Title) && _settings.LearningEnabled)
+            {
+                _suggestions.RecordWord(chosen.Title, isBurmese: false, _previousWord, typed: false);
+                MarkDirty();
+            }
+            return new KeyEventResponse
+            {
+                Handled = true,
+                CommitText = chosen.Title,
+                // A pending composition is ended (kept) by the DLL before it verifies the text.
+                ReplaceBefore = input,
+                MarkedText = "",
+            };
+        }
+
+        var commit = pending + chosen.Suffix;
+        if (_settings.LearningEnabled)
+        {
+            _suggestions.RecordBigram(_previousWord, chosen.Title);
+            _suggestions.RecordWord(chosen.Title, _isBurmese, _previousWord, typed: false);
+            MarkDirty();
+        }
+        ShiftPrevious(chosen.Title);
+        // Burmese is unspaced: offer the next word right away. English waits for Space.
+        if (_isBurmese) ShowNextWordCandidates(isBurmese: true);
         return new KeyEventResponse { Handled = true, CommitText = commit, MarkedText = "" };
     }
+
+    private static bool LooksLikeWord(string s) => s.Length >= 2 && s.All(c => Completions.IsAsciiLetter(c) || c == '\'');
+
+    private KeyEventResponse RunAction(string actionId, KeyEventRequest req)
+    {
+        switch (actionId)
+        {
+            case "confirm-app" when _rewritePhase == RewritePhase.AwaitConfirm && _rewriteSnapshot is RewriteSnapshot snap:
+                if (RewriteCfg.IsBrowser(snap.App)) _sessionConfirmedApps.Add(snap.App);
+                else if (!_settings.RewriteConfirmedApps.Contains(snap.App, StringComparer.OrdinalIgnoreCase))
+                {
+                    _settings.RewriteConfirmedApps.Add(snap.App);
+                    SaveSettingsLocked();
+                }
+                BeginRewrite(snap);
+                return Unchanged(handled: true);
+            case "configure":
+                CancelRewriteLocked();
+                ClearCandidates();
+                ThreadPool.QueueUserWorkItem(_ => ConfigureAIRequested?.Invoke());
+                return Unchanged(handled: true);
+            default:
+                CancelRewriteLocked();
+                ClearCandidates();
+                return Unchanged(handled: true);
+        }
+    }
+
+    // ---------------- AI Rewrite (Ctrl+Alt+R)
+
+    private KeyEventResponse StartRewrite(KeyEventRequest req)
+    {
+        CancelRewriteLocked();
+        CancelGrammarLocked();
+        var pending = _composition.FinalizedText;
+        _composition.Clear();
+        ResetWordState();
+        var resp = new KeyEventResponse { Handled = true, CommitText = pending, MarkedText = "" };
+        var cfg = RewriteCfg;
+        var app = _app;
+
+        if (!cfg.RewriteEnabled)
+        {
+            ShowError("AI Rewrite is off — enable it from the tray menu");
+            return resp;
+        }
+        if (!AIReady)
+        {
+            ShowCandidates(new List<SuggestionItem> { SuggestionItem.ActionRow("AI key missing — Configure AI…", "configure") });
+            return resp;
+        }
+        if (!cfg.IsRewriteAllowed(app))
+        {
+            ShowError("Rewrite not enabled for this app");
+            return resp;
+        }
+
+        RewriteSnapshot snapshot;
+        if (!string.IsNullOrEmpty(req.Selection))
+        {
+            snapshot = new RewriteSnapshot(req.Selection, "", IsSelection: true, app);
+        }
+        else if (req.Before is null)
+        {
+            ShowError("Select the text first, then press Ctrl+Alt+R");
+            return resp;
+        }
+        else
+        {
+            var source = req.Before + pending;
+            int nl = source.LastIndexOfAny(new[] { '\n', '\r', '\u2029', '\u2028' });
+            if (nl < 0 && !req.BeforeIsStart && source.Length >= 1000)
+            {
+                ShowError($"Draft too long (max {cfg.MaxSourceScalars} chars)");
+                return resp;
+            }
+            var paragraph = source[(nl + 1)..];
+            var core = paragraph.TrimEnd();
+            var trailing = paragraph[core.Length..];
+            core = core.TrimStart();
+            snapshot = new RewriteSnapshot(core, trailing, IsSelection: false, app);
+        }
+
+        if (snapshot.Draft.Trim().Length == 0)
+        {
+            ShowError("Nothing to rewrite");
+            return resp;
+        }
+
+        bool confirmed = _sessionConfirmedApps.Contains(app)
+                         || (!cfg.IsBrowser(app) && _settings.RewriteConfirmedApps.Contains(app, StringComparer.OrdinalIgnoreCase));
+        _rewriteSnapshot = snapshot;
+        if (!confirmed)
+        {
+            _rewritePhase = RewritePhase.AwaitConfirm;
+            var name = string.IsNullOrEmpty(app) ? "this app" : app;
+            var label = cfg.IsBrowser(app) ? $"Allow AI Rewrite in {name} this session? (Tab)" : $"Allow AI Rewrite in {name}? (Tab)";
+            ShowCandidates(new List<SuggestionItem>
+            {
+                SuggestionItem.ActionRow(label, "confirm-app"),
+                SuggestionItem.ActionRow("Esc cancels", "dismiss"),
+            });
+            return resp;
+        }
+        BeginRewrite(snapshot);
+        return resp;
+    }
+
+    private void ShowError(string message)
+    {
+        ShowCandidates(new List<SuggestionItem> { SuggestionItem.ActionRow(message, "dismiss") });
+        ActivityChanged?.Invoke("failed");
+    }
+
+    private void BeginRewrite(RewriteSnapshot snap)
+    {
+        var cfg = RewriteCfg;
+        var reason = RewriteMasking.BlockReason(snap.Draft, cfg.MaxSourceScalars);
+        if (reason != RewriteBlockReason.None)
+        {
+            _rewritePhase = RewritePhase.Idle;
+            ShowError(reason switch
+            {
+                RewriteBlockReason.Empty => "Nothing to rewrite",
+                RewriteBlockReason.TooLong => $"Draft too long (max {cfg.MaxSourceScalars} chars)",
+                RewriteBlockReason.HandleOrUrl => "Remove @ / links, then retry",
+                RewriteBlockReason.Path => "Remove file paths, then retry",
+                _ => "Looks like a secret — Rewrite disabled",
+            });
+            return;
+        }
+
+        var mask = RewriteMasking.Mask(snap.Draft, cfg.CustomMaskTerms);
+        bool targetEnglish = RewriteMasking.PrefersEnglishTarget(snap.Draft);
+        var prompt = RewritePrompt.Build(mask.Masked, targetEnglish ? "English" : "same-as-source", cfg.IsFormal);
+        _rewritePhase = RewritePhase.Pending;
+        _rewriteSnapshot = snap;
+        ShowCandidates(new List<SuggestionItem> { SuggestionItem.ActionRow("✦ Rewriting…  (Esc cancels)", "dismiss") });
+        ActivityChanged?.Invoke("rewriting");
+        Log("rewrite: request sent");
+
+        var cts = new CancellationTokenSource();
+        _rewriteCts = cts;
+        _ = Task.Run(async () =>
+        {
+            var (text, failure) = await GenerateAsync(prompt, cfg.MaxTokens, cfg.RequestTimeoutSeconds, 0.4, cts.Token);
+            lock (_gate)
+            {
+                if (cts.IsCancellationRequested || _rewriteCts != cts || _rewritePhase != RewritePhase.Pending) return;
+                if (text is null)
+                {
+                    _rewritePhase = RewritePhase.Idle;
+                    Log($"rewrite: failed ({failure})");
+                    if (failure is AISuggester.AIFailure.MissingKey or AISuggester.AIFailure.KeyRejected or AISuggester.AIFailure.Quota)
+                        ShowCandidates(new List<SuggestionItem> { SuggestionItem.ActionRow(AISuggester.FailureMessage(failure), "configure") });
+                    else ShowError(AISuggester.FailureMessage(failure));
+                    ActivityChanged?.Invoke("failed");
+                    return;
+                }
+                var rows = BuildRewriteRows(text, snap.Draft, mask, out bool badResponse);
+                if (rows.Count == 0)
+                {
+                    _rewritePhase = RewritePhase.Idle;
+                    ShowError(badResponse ? "Rewrite failed — try again" : "Rewrite failed — placeholders mismatch");
+                    return;
+                }
+                _rewritePhase = RewritePhase.Showing;
+                ShowCandidates(rows, selected: 0);
+                ActivityChanged?.Invoke("done");
+                Log($"rewrite: {rows.Count} variants");
+            }
+        });
+    }
+
+    private static List<SuggestionItem> BuildRewriteRows(string raw, string draft, MaskResult mask, out bool badResponse)
+    {
+        badResponse = false;
+        var rows = new List<SuggestionItem>();
+        if (RewriteResponseParser.Parse(raw) is not RewriteVariants parsed)
+        {
+            badResponse = true;
+            return rows;
+        }
+        foreach (var (tone, text) in RewriteResponseParser.CollapseDuplicates(parsed))
+        {
+            if (!RewriteMasking.IsAcceptableVariant(text, mask.Masked))
+            {
+                if (RewriteMasking.LooksLikeZawgyi(text) || RewriteMasking.ExceedsRunawayLength(text, mask.Masked)) badResponse = true;
+                continue;
+            }
+            // Put the user's own numbers / times back exactly as typed (mac re-rendered English drafts with ၀-၉ digits).
+            if (AutoGrammar.Restore(text, draft, mask) is string unmasked)
+                rows.Add(new SuggestionItem(unmasked, unmasked, IsAI: true) { Kind = CandidateKind.RewriteVariant, Label = tone });
+        }
+        return rows;
+    }
+
+    private KeyEventResponse InsertRewriteVariant(SuggestionItem chosen)
+    {
+        var snap = _rewriteSnapshot;
+        CancelRewriteLocked();
+        ClearCandidates();
+        ActivityChanged?.Invoke(null);
+        if (snap is null) return Unchanged(handled: true);
+        ResetWordState();
+        if (snap.IsSelection)
+        {
+            _undoSlot = (chosen.Title, snap.Draft);
+            return new KeyEventResponse { Handled = true, CommitText = chosen.Title, ExpectSelection = snap.Draft, MarkedText = "" };
+        }
+        _undoSlot = (chosen.Title + snap.Trailing, snap.Draft + snap.Trailing);
+        return new KeyEventResponse
+        {
+            Handled = true,
+            CommitText = chosen.Title + snap.Trailing,
+            ReplaceBefore = snap.Draft + snap.Trailing,
+            MarkedText = "",
+        };
+    }
+
+    private KeyEventResponse UndoReplacement()
+    {
+        CancelRewriteLocked();
+        if (_undoSlot is not (string inserted, string original))
+            return CommitAndPassThrough();
+        _undoSlot = null;
+        var pending = _composition.FinalizedText;
+        _composition.Clear();
+        ResetWordState();
+        ClearCandidates();
+        if (pending.Length > 0) return new KeyEventResponse { Handled = true, CommitText = pending, MarkedText = "" };
+        return new KeyEventResponse { Handled = true, CommitText = original, ReplaceBefore = inserted, MarkedText = "" };
+    }
+
+    private void CancelRewriteLocked()
+    {
+        _rewriteCts?.Cancel();
+        _rewriteCts = null;
+        if (_rewritePhase != RewritePhase.Idle) ActivityChanged?.Invoke(null);
+        _rewritePhase = RewritePhase.Idle;
+        _rewriteSnapshot = null;
+    }
+
+    // ---------------- Auto Grammar (opt-in, per app)
+
+    private static bool IsTypingKey(int vk) =>
+        (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || vk == VK_SPACE || vk == VK_BACK
+        || (vk >= 0xBA && vk <= 0xC0) || (vk >= 0xDB && vk <= 0xDE) || (vk >= 0x60 && vk <= 0x6F);
+
+    private void ArmGrammarTimer(KeyEventRequest req)
+    {
+        var cfg = RewriteCfg;
+        if (!cfg.IsAutoGrammarAllowed(_app) || !IsTypingKey(req.VkCode) || !AIReady) return;
+        long gen = _grammarGen;
+        var app = _app;
+        _grammarTimer = new Timer(_ =>
+        {
+            lock (_gate)
+            {
+                if (gen != _grammarGen || app != _app || !_composition.IsEmpty || _rewritePhase != RewritePhase.Idle) return;
+                if (_currentCandidates.Count > 0 && _selectedIndex.HasValue) return; // user is navigating the popup
+                _pendingPoke = Poke.GrammarRead;
+            }
+            PokeFocusedApp?.Invoke(IpcProtocol.VK_CANDIDATE_CLICK);
+        }, null, Math.Max(500, cfg.AutoGrammarIdleMs), Timeout.Infinite);
+    }
+
+    private void StartGrammarCheck(KeyEventRequest req)
+    {
+        var cfg = RewriteCfg;
+        if (!cfg.IsAutoGrammarAllowed(_app) || req.Before is null || !_composition.IsEmpty) return;
+        if (AutoGrammar.ExtractCurrent(req.Before) is not AutoGrammar.Extracted ex) return;
+        if (_grammarRecent.Contains(ex.Text)) return;
+        if (RewriteMasking.BlockReason(ex.Text, cfg.MaxSourceScalars) != RewriteBlockReason.None) return;
+        if (AutoGrammar.LooksRomanizedBurmese(ex.Text)) return;
+        if (!_grammarLimiter.TryAcquire(DateTime.UtcNow)) return;
+        _grammarRecent.Insert(ex.Text);
+
+        var mask = RewriteMasking.Mask(ex.Text, cfg.CustomMaskTerms);
+        var prompt = RewritePrompt.BuildAuto(mask.Masked, cfg.IsFormal, ex.Unfinished);
+        long gen = _grammarGen;
+        bool auto = !string.Equals(cfg.AutoGrammarApply, "suggest", StringComparison.OrdinalIgnoreCase);
+        ActivityChanged?.Invoke("grammar");
+        var cts = new CancellationTokenSource();
+        _ = Task.Run(async () =>
+        {
+            var (text, _) = await GenerateAsync(prompt, 300, cfg.RequestTimeoutSeconds, 0.2, cts.Token);
+            bool poke = false;
+            lock (_gate)
+            {
+                ActivityChanged?.Invoke(null);
+                if (gen != _grammarGen || text is null) return;
+                if (RewriteResponseParser.ParseGrammar(text) is not (string corrected0, bool changed, _)) return;
+                var corrected = ex.Unfinished ? AutoGrammar.KeepTrailingPunctuation(ex.Text, corrected0) : corrected0;
+                if (!RewriteMasking.IsAcceptableVariant(corrected, mask.Masked)) return;
+                if (AutoGrammar.Restore(corrected, ex.Text, mask) is not string restored) return;
+                if (!AutoGrammar.ShouldShow(ex.Text, restored, changed)) return;
+                _grammarRecent.Insert(restored);
+                _grammarPending = (ex.Text, ex.Trailing, restored, gen);
+                if (auto && AutoGrammar.IsSafeForAutoApply(ex.Text, restored))
+                {
+                    _pendingPoke = Poke.GrammarApply;
+                    poke = true;
+                }
+                else
+                {
+                    ShowCandidates(new List<SuggestionItem>
+                    {
+                        new(restored, restored, IsAI: true) { Kind = CandidateKind.Grammar, Label = "Grammar ⇥" },
+                    });
+                }
+            }
+            if (poke) PokeFocusedApp?.Invoke(IpcProtocol.VK_CANDIDATE_CLICK);
+        });
+    }
+
+    private KeyEventResponse ApplyGrammar()
+    {
+        if (_grammarPending is not (string sentence, string trailing, string corrected, long gen) || gen != _grammarGen)
+        {
+            _grammarPending = null;
+            return Unchanged(handled: false);
+        }
+        _grammarPending = null;
+        _undoSlot = (corrected + trailing, sentence + trailing);
+        ShowCandidates(new List<SuggestionItem> { SuggestionItem.ActionRow("✦ Grammar fixed · Ctrl+Alt+Z undo", "dismiss") });
+        return new KeyEventResponse
+        {
+            Handled = true,
+            CommitText = corrected + trailing,
+            ReplaceBefore = sentence + trailing,
+            MarkedText = "",
+        };
+    }
+
+    private void CancelGrammarLocked()
+    {
+        _grammarGen++;
+        _grammarTimer?.Dispose();
+        _grammarTimer = null;
+        _grammarPending = null;
+        if (_pendingPoke != Poke.None) _pendingPoke = Poke.None;
+    }
+
+    // ---------------- helpers
 
     private KeyEventResponse Unchanged(bool handled) =>
         new() { Handled = handled, MarkedText = _composition.FinalizedText };
@@ -383,48 +1101,46 @@ public sealed class KeyboardEngine
     {
         var pending = _composition.FinalizedText;
         _composition.Clear();
-        _committedPrefix = string.Empty;
-        _englishWord = string.Empty;
+        ResetWordState();
         ClearCandidates();
         return new KeyEventResponse { Handled = false, CommitText = pending, MarkedText = "" };
     }
 
-    private void RefreshBurmeseCandidates()
+    private void ShowCandidates(List<SuggestionItem> items, int? selected = null)
     {
-        if (!_suggestionsEnabled)
+        if (items.Count == 0)
         {
             ClearCandidates();
             return;
         }
-        var full = _committedPrefix + _composition.FinalizedText;
-        if (string.IsNullOrEmpty(full))
-        {
-            ClearCandidates();
-            return;
-        }
-        _currentCandidates = _suggestions.SuggestBurmese(full, _previousWord, limit: 5);
-        _selectedIndex = null;
-        long generation = ++_generation;
-        EmitCurrentCandidates();
-
-        if (!_ai.IsEnabled) return;
-
-        // Debounced AI lookup (300ms). Results are merged only if nothing was typed meanwhile.
         _aiCts?.Cancel();
-        _aiCts = new CancellationTokenSource();
-        var token = _aiCts.Token;
+        _currentCandidates = items;
+        _selectedIndex = selected;
+        _generation++;
+        EmitCurrentCandidates();
+    }
+
+    /// <summary>Debounced (300 ms) AI completions, merged only if nothing was typed meanwhile.</summary>
+    private void ScheduleAIMerge(string prefix, bool isBurmese)
+    {
+        if (!_ai.IsEnabled || !AISuggester.IsSafePrefix(prefix)) return;
+        _aiCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _aiCts = cts;
+        long generation = _generation;
         var prev = _previousWord;
         var baseCopy = _currentCandidates.ToList();
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(300, token);
-                var aiItems = await _ai.FetchCompletionsAsync(full, prev, isBurmese: true, token);
+                await Task.Delay(300, cts.Token);
+                var aiItems = await _ai.FetchCompletionsAsync(prefix, prev, isBurmese, cts.Token);
                 if (aiItems.Count == 0) return;
                 lock (_gate)
                 {
-                    if (token.IsCancellationRequested || generation != _generation) return;
+                    if (cts.IsCancellationRequested || generation != _generation) return;
+                    // AI rows continue the current word, so their suffix applies after the typed prefix.
                     var merged = baseCopy.Take(3).ToList();
                     var seen = new HashSet<string>(merged.Select(x => x.Title), StringComparer.OrdinalIgnoreCase);
                     foreach (var a in aiItems)
@@ -437,7 +1153,7 @@ public sealed class KeyboardEngine
                 }
             }
             catch { }
-        }, token);
+        }, cts.Token);
     }
 
     private void ClearCandidates()
@@ -456,50 +1172,84 @@ public sealed class KeyboardEngine
         CandidatesUpdated?.Invoke(_currentCandidates.ToList(), _lastCaretX, _lastCaretY, _lastCaretHeight, _selectedIndex);
     }
 
-    // ---------------- learned English persistence (%APPDATA%\MBoard\learned-english.txt, "word<TAB>count")
+    // ---------------- persistence
 
-    private void LoadLearnedEnglish()
+    private void SaveSettingsLocked() => _settings.Save(_settingsPath);
+
+    public void SaveSettings()
     {
-        try
-        {
-            if (!File.Exists(_learnedEnglishPath)) return;
-            var entries = File.ReadAllLines(_learnedEnglishPath)
-                .Select(l => l.Split('\t'))
-                .Where(p => p.Length == 2 && int.TryParse(p[1], out _))
-                .Select(p => new KeyValuePair<string, int>(p[0], int.Parse(p[1])));
-            _suggestions.LoadLearnedEnglish(entries);
-        }
-        catch (Exception ex) { Log($"load learned English failed: {ex.Message}"); }
+        lock (_gate) SaveSettingsLocked();
     }
 
-    private void SaveLearnedEnglishThrottled()
+    private void MarkDirty()
     {
-        if ((DateTime.UtcNow - _lastLearnedSave).TotalSeconds < 30) return;
-        _lastLearnedSave = DateTime.UtcNow;
-        var snapshot = _suggestions.LearnedEnglish.OrderByDescending(x => x.Value).Take(5000)
-            .Select(x => $"{x.Key}\t{x.Value}").ToList();
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(_learnedEnglishPath)!);
-                File.WriteAllLines(_learnedEnglishPath, snapshot);
-            }
-            catch (Exception ex) { Log($"save learned English failed: {ex.Message}"); }
-        });
+        _dirty = true;
+        _saveTimer ??= new Timer(_ => SaveLearnedNow(), null, Timeout.Infinite, Timeout.Infinite);
+        _saveTimer.Change(1500, Timeout.Infinite);
     }
 
-    public void SaveLearnedEnglishNow()
+    public void SaveLearnedNow()
     {
-        List<string> snapshot;
+        string learned, bigrams;
         lock (_gate)
-            snapshot = _suggestions.LearnedEnglish.OrderByDescending(x => x.Value).Take(5000)
-                .Select(x => $"{x.Key}\t{x.Value}").ToList();
+        {
+            if (!_dirty) return;
+            _dirty = false;
+            learned = _suggestions.Learned.Serialize();
+            bigrams = _suggestions.Bigrams.Serialize();
+        }
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_learnedEnglishPath)!);
-            File.WriteAllLines(_learnedEnglishPath, snapshot);
+            Directory.CreateDirectory(_dataDir);
+            WriteAtomic(_learnedPath, learned);
+            WriteAtomic(_bigramPath, bigrams);
         }
-        catch { }
+        catch (Exception ex) { Log($"save learned words failed: {ex.Message}"); }
     }
+
+    /// <summary>Kept for the tray's Exit handler.</summary>
+    public void SaveLearnedEnglishNow() => SaveLearnedNow();
+
+    private static void WriteAtomic(string path, string content)
+    {
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, content);
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    public void ClearLearned()
+    {
+        lock (_gate)
+        {
+            _suggestions.Learned.Clear();
+            _suggestions.Bigrams.Clear();
+            ForgetPrevious();
+            _dirty = true;
+        }
+        SaveLearnedNow();
+    }
+
+    /// <summary>v0.5.0 kept typed English words in learned-english.txt ("word&lt;TAB&gt;count"): fold them in once.</summary>
+    private void MigrateLegacyLearnedEnglish()
+    {
+        var legacy = Path.Combine(_dataDir, "learned-english.txt");
+        try
+        {
+            if (!File.Exists(legacy) || File.Exists(_learnedPath)) return;
+            foreach (var line in File.ReadAllLines(legacy))
+            {
+                var parts = line.Split('\t');
+                if (parts.Length != 2 || !int.TryParse(parts[1], out var count)) continue;
+                for (int i = 0; i < Math.Min(count, 3); i++)
+                    _suggestions.RecordWord(parts[0], isBurmese: false, previous: null, typed: true);
+            }
+            _dirty = true;
+            SaveLearnedNow();
+            File.Move(legacy, legacy + ".migrated", overwrite: true);
+        }
+        catch (Exception ex) { Log($"legacy learned-english migration failed: {ex.Message}"); }
+    }
+
+    /// <summary>Test seam: run all pending learning writes synchronously.</summary>
+    public void Flush() => SaveLearnedNow();
 }

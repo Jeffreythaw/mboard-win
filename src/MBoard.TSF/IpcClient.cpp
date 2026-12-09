@@ -2,6 +2,8 @@
 #include "Guids.h"
 #include <windows.h>
 #include <sstream>
+#include <cwchar>
+#include <cwctype>
 
 namespace {
 
@@ -88,6 +90,39 @@ std::string ExtractJsonString(const std::string& json, const std::string& key) {
     return val;
 }
 
+// JSON string literal (with quotes) for a UTF-16 string: escapes quotes, backslashes and control characters,
+// everything else is sent as UTF-8.
+std::string JsonString(const std::wstring& w) {
+    std::wstring escaped;
+    escaped.reserve(w.size() + 2);
+    for (wchar_t c : w) {
+        switch (c) {
+        case L'"': escaped += L"\\\""; break;
+        case L'\\': escaped += L"\\\\"; break;
+        case L'\n': escaped += L"\\n"; break;
+        case L'\r': escaped += L"\\r"; break;
+        case L'\t': escaped += L"\\t"; break;
+        default:
+            if (c < 0x20) {
+                wchar_t buf[8];
+                swprintf(buf, 8, L"\\u%04x", (unsigned)c);
+                escaped += buf;
+            } else {
+                escaped.push_back(c);
+            }
+        }
+    }
+    std::string out = "\"";
+    if (!escaped.empty()) {
+        int needed = WideCharToMultiByte(CP_UTF8, 0, escaped.c_str(), (int)escaped.size(), nullptr, 0, nullptr, nullptr);
+        std::string utf8(needed, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, escaped.c_str(), (int)escaped.size(), utf8.data(), needed, nullptr, nullptr);
+        out += utf8;
+    }
+    out += "\"";
+    return out;
+}
+
 bool JsonBool(const std::string& json, const char* key) {
     std::string needle = std::string("\"") + key + "\":true";
     return json.find(needle) != std::string::npos;
@@ -119,18 +154,25 @@ IpcKeyResponse IpcClient::Send(const IpcKeyRequest& req) {
         << ",\"CapsLock\":" << (req.capsLock ? "true" : "false")
         << ",\"CaretX\":" << req.caretX
         << ",\"CaretY\":" << req.caretY
-        << ",\"CaretHeight\":" << req.caretHeight << "}";
+        << ",\"CaretHeight\":" << req.caretHeight
+        << ",\"App\":" << JsonString(req.app);
+    if (req.hasBefore) {
+        oss << ",\"Before\":" << JsonString(req.before)
+            << ",\"BeforeIsStart\":" << (req.beforeIsStart ? "true" : "false");
+    }
+    if (!req.selection.empty()) oss << ",\"Selection\":" << JsonString(req.selection);
+    oss << "}";
 
     std::string payload = oss.str();
-    char buf[8192] = {};
+    static thread_local std::string buf(65536, '\0');
     DWORD bytesRead = 0;
 
     BOOL ok = CallNamedPipeW(
         MBOARD_PIPE_NAME,
         (LPVOID)payload.data(),
         (DWORD)payload.size(),
-        buf,
-        sizeof(buf) - 1,
+        buf.data(),
+        (DWORD)buf.size() - 1,
         &bytesRead,
         150 // short timeout so host apps never hang if the server is busy or closed
     );
@@ -141,14 +183,29 @@ IpcKeyResponse IpcClient::Send(const IpcKeyRequest& req) {
     }
     g_serverDownUntil = 0;
 
-    std::string reply(buf, bytesRead);
+    std::string reply(buf.data(), bytesRead);
     resp.ok = true;
     resp.handled = JsonBool(reply, "Handled");
     resp.hasCandidates = JsonBool(reply, "HasCandidates");
     resp.english = reply.find("\"ActiveLanguage\":\"en\"") != std::string::npos;
     resp.commitText = Utf8ToWide(ExtractJsonString(reply, "CommitText"));
     resp.markedText = Utf8ToWide(ExtractJsonString(reply, "MarkedText"));
+    resp.replaceBefore = Utf8ToWide(ExtractJsonString(reply, "ReplaceBefore"));
+    resp.expectSelection = Utf8ToWide(ExtractJsonString(reply, "ExpectSelection"));
     return resp;
+}
+
+const std::wstring& IpcClient::HostAppName() {
+    static std::wstring name = [] {
+        wchar_t path[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        std::wstring full(path, (n > 0 && n < MAX_PATH) ? n : 0);
+        size_t slash = full.find_last_of(L"\\/");
+        std::wstring base = slash == std::wstring::npos ? full : full.substr(slash + 1);
+        for (auto& c : base) c = (wchar_t)towlower(c);
+        return base;
+    }();
+    return name;
 }
 
 void IpcClient::EnsureServerRunning(HMODULE dllModule) {

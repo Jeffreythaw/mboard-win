@@ -7,6 +7,19 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 - **`src/MBoard.Server/` (C# .NET 8 Windows WPF/Tray Host)**: Named Pipe server (`\\.\pipe\MBoardWinEngine`), System Tray (`MM`/`EN`, `Shift+Space` toggle), and host for candidate popup & AI suggestions.
 - **`tests/MBoard.Core.Tests/`**: Pyidaungsu MM typing tests (ported from `mboard-mac`), Burmese/English suggestion tests, AI key rotation tests and `KeyboardEngine` tests that simulate a TSF host (Shift handling, Tab/Esc/click, EN mode).
 
+## What's new in 0.6.0 — macOS feature parity
+
+- **Learns your words** (Burmese + English): picks and typed words with a 30-day half-life and preceding-word context (`learned-words.json`), personal next-word pairs (`learned-bigrams.json`). Tray → *Learn My Words* / *Clear Learned Words…*.
+- **Smarter suggestions** (ported from mboard-mac): conversational Burmese list with speech-ending ranking, updated `BurmeseWords.txt`, Burmese/English trigram + next-word phrase maps, ranked work/engineering vocabulary.
+- **English fixes**: common typos (`teh` → `the`), missing apostrophes (`dont` → `don't`), joined words (`seeyou` → `see you`) — shown as rows that replace the word (Tab).
+- **Arithmetic**: type `12+7=` (or `၁၂+၇=`) → Tab appends `19`, or pick the second row to replace the expression.
+- **Text replacements**: `%APPDATA%\MBoard\text-replacements.txt` (`shortcut<TAB>replacement`). Space expands, Backspace right after undoes.
+- **✦ AI Rewrite** — `Ctrl+Alt+R` on the current paragraph (or the selection) → Friendly / Professional / Brief; `Ctrl+Alt+Z` undoes. Privacy guards from mboard-mac: @/URL/path/secret refusal, digits + times masked before sending, password-manager apps denied, confirm per app (browsers once per session).
+- **✦ Auto Grammar** (opt-in, tray): after a 2 s pause the current sentence is corrected in place (`Ctrl+Alt+Z` undoes) or offered as a row (`"autoGrammarApply": "suggest"` in `rewrite-config.json`). Rate-limited to 6/min.
+- **AI suggestions in English mode** too (same debounce as Burmese).
+- Tray: toggles for all of the above, ✦ activity badge, *Check for Updates* (GitHub Releases).
+- Every document change made on your behalf is **re-verified by the DLL** against the live text right before it happens; if the text changed, nothing is inserted.
+
 ## What's new in 0.5.0
 
 - **Typing engine parity with macOS**: `BurmeseComposition` is now a direct port of `mboard-mac`, so conflicting marks replace each other (ိ → ီ, ု → ူ) and MyanSan shortcuts (စ + ျ → ဈ, သ + ြ → ဩ, ဩော် → ဪ) work.
@@ -29,7 +42,7 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 
 ## Download & Install (Windows 10/11 x64)
 
-1. Download **`MBoard-Setup-v0.5.0-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
+1. Download **`MBoard-Setup-v0.6.0-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
 2. Double-click the installer (self-contained — no separate .NET Desktop Runtime install required). Setup automatically:
    - installs `MBoard.Server.exe`, `MBoardTSF.dll`, and the `Masterpiece Yay Chan Zin` Burmese font,
    - registers `MBoardTSF.dll` with Windows Text Services Framework (`regsvr32`),

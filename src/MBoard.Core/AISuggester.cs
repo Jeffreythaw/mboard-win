@@ -115,9 +115,9 @@ public sealed class AISuggester
     private static readonly AIKeyRotator KeyRotator = new();
     public string ConfigPath { get; }
 
-    public AISuggester()
+    public AISuggester(string? dataDirectory = null)
     {
-        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MBoard");
+        var dir = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MBoard");
         Directory.CreateDirectory(dir);
         ConfigPath = Path.Combine(dir, "ai-config.json");
         EnsureDefaultConfig();
@@ -205,6 +205,102 @@ public sealed class AISuggester
             if ("@:/\\._#?=&%$".Contains(c)) return false;
         }
         return true;
+    }
+
+    public enum AIFailure { None, MissingKey, KeyRejected, Quota, Network, BadResponse, Cancelled }
+
+    public static string FailureMessage(AIFailure f) => f switch
+    {
+        AIFailure.MissingKey => "AI key missing — tray menu → Configure AI Key…",
+        AIFailure.KeyRejected => "AI key rejected — check ai-config.json",
+        AIFailure.Quota => "AI quota reached — try again later",
+        AIFailure.Network => "AI unreachable — check the network",
+        AIFailure.BadResponse => "AI reply unusable — try again",
+        _ => "AI request failed",
+    };
+
+    /// <summary>One request with multi-key rotation. Returns the model's raw text (JSON mode).</summary>
+    public async Task<(string? Text, AIFailure Failure)> GenerateAsync(string prompt, int maxTokens, double timeoutSeconds,
+                                                                       double temperature, CancellationToken ct)
+    {
+        var cfg = CurrentConfig;
+        var keys = cfg.ResolveApiKeys();
+        if (!cfg.Enabled || keys.Count == 0) return (null, AIFailure.MissingKey);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 1, 60)));
+        var last = AIFailure.Network;
+        try
+        {
+            foreach (int idx in KeyRotator.OrderedIndices(keys.Count))
+            {
+                timeout.Token.ThrowIfCancellationRequested();
+                using var req = BuildRequest(cfg, keys[idx], prompt, maxTokens, temperature);
+                using var resp = await LongHttp.SendAsync(req, timeout.Token);
+                var body = await resp.Content.ReadAsStringAsync(timeout.Token);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    int code = (int)resp.StatusCode;
+                    last = code is 401 or 403 ? AIFailure.KeyRejected : code == 429 ? AIFailure.Quota : AIFailure.Network;
+                    if (AIKeyPool.ShouldRotateOnResponse(resp.StatusCode, body))
+                    {
+                        KeyRotator.AdvanceAfterFailure(idx, keys.Count);
+                        continue;
+                    }
+                    return (null, last);
+                }
+                KeyRotator.RecordSuccess(idx, keys.Count);
+                var text = ExtractText(cfg, body);
+                return string.IsNullOrWhiteSpace(text) ? (null, AIFailure.BadResponse) : (text, AIFailure.None);
+            }
+            return (null, last);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return (null, AIFailure.Cancelled); }
+        catch (OperationCanceledException) { return (null, AIFailure.Network); }
+        catch (HttpRequestException) { return (null, AIFailure.Network); }
+        catch (Exception) { return (null, AIFailure.BadResponse); }
+    }
+
+    private static readonly HttpClient LongHttp = new() { Timeout = TimeSpan.FromSeconds(60) };
+
+    private static bool IsOpenAI(AIConfig cfg) => cfg.Provider.Equals("openai-compatible", StringComparison.OrdinalIgnoreCase);
+
+    private static HttpRequestMessage BuildRequest(AIConfig cfg, string key, string prompt, int maxTokens, double temperature)
+    {
+        if (IsOpenAI(cfg))
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post, cfg.BaseURL);
+            req.Headers.Add("Authorization", $"Bearer {key}");
+            var body = JsonSerializer.Serialize(new
+            {
+                model = cfg.Model,
+                messages = new[] { new { role = "user", content = prompt } },
+                temperature,
+                max_tokens = maxTokens,
+            });
+            req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            return req;
+        }
+        var gemini = new HttpRequestMessage(HttpMethod.Post, AIKeyPool.BuildGeminiGenerateContentUrl(cfg.Model));
+        gemini.Headers.Add(AIKeyPool.GeminiHeaderName, key);
+        var gbody = JsonSerializer.Serialize(new
+        {
+            contents = new[] { new { parts = new[] { new { text = prompt } } } },
+            generationConfig = new { temperature, maxOutputTokens = maxTokens, responseMimeType = "application/json" }
+        });
+        gemini.Content = new StringContent(gbody, Encoding.UTF8, "application/json");
+        return gemini;
+    }
+
+    private static string? ExtractText(AIConfig cfg, string body)
+    {
+        using var doc = JsonDocument.Parse(body);
+        if (IsOpenAI(cfg))
+            return doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString();
+        var parts = doc.RootElement.GetProperty("candidates")[0].GetProperty("content").GetProperty("parts");
+        var sb = new StringBuilder();
+        foreach (var part in parts.EnumerateArray())
+            if (part.TryGetProperty("text", out var t)) sb.Append(t.GetString());
+        return sb.ToString();
     }
 
     public async Task<List<SuggestionItem>> FetchCompletionsAsync(string prefix, string? previousWord, bool isBurmese, CancellationToken ct)

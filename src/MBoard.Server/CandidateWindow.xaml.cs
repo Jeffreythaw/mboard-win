@@ -104,28 +104,38 @@ public partial class CandidateWindow : Window
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+            bool isActionRow = item.Kind == CandidateKind.Action;
             var num = new TextBlock
             {
-                Text = (i + 1).ToString(),
+                Text = isActionRow ? "✦" : (i + 1).ToString(),
                 FontSize = 11,
                 VerticalAlignment = VerticalAlignment.Center,
-                Foreground = new SolidColorBrush(Color.FromArgb(0xAA, 0xFF, 0xFF, 0xFF))
+                Foreground = isActionRow
+                    ? new SolidColorBrush(Color.FromRgb(0xC0, 0x84, 0xFC))
+                    : new SolidColorBrush(Color.FromArgb(0xAA, 0xFF, 0xFF, 0xFF))
             };
             Grid.SetColumn(num, 0);
 
+            bool longText = item.Kind is CandidateKind.RewriteVariant or CandidateKind.Grammar or CandidateKind.Action;
             var word = new TextBlock
             {
                 Text = item.Title,
                 FontFamily = _burmeseFont,
-                FontSize = 16,
+                FontSize = isActionRow ? 13 : 16,
+                FontStyle = isActionRow ? FontStyles.Italic : FontStyles.Normal,
                 VerticalAlignment = VerticalAlignment.Center,
-                Foreground = Brushes.White,
-                Margin = new Thickness(4, 0, 12, 0)
+                Foreground = isActionRow ? new SolidColorBrush(Color.FromArgb(0xDD, 0xFF, 0xFF, 0xFF)) : Brushes.White,
+                Margin = new Thickness(4, 0, 12, 0),
+                TextWrapping = longText ? TextWrapping.Wrap : TextWrapping.NoWrap,
+                MaxWidth = longText ? 460 : double.PositiveInfinity,
             };
             Grid.SetColumn(word, 1);
 
-            string aiBadge = item.IsAI ? "✦ " : "";
-            string hintText = isActive ? $"{aiBadge}⏎" : isDefaultTab ? $"{aiBadge}⇥" : (item.IsAI ? "✦" : "");
+            string aiBadge = item.IsAI && !isActionRow ? "✦ " : "";
+            string key = isActive ? "⏎" : isDefaultTab ? "⇥" : "";
+            string label = item.Label is { Length: > 0 } l && item.Kind != CandidateKind.Replace ? l + " " : "";
+            string hintText = isActionRow ? key : $"{aiBadge}{label}{key}".Trim();
+            if (hintText.Length == 0 && item.Kind == CandidateKind.Replace) hintText = "↺";
             var hint = new TextBlock
             {
                 Text = hintText,

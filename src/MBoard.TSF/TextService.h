@@ -51,9 +51,9 @@ public:
     STDMETHODIMP OnPopContext(ITfContext* pic) override;
 
     // Called from edit sessions
-    void ApplyEdit(TfEditCookie ec, ITfContext* pic, const std::wstring& commitText,
-                   const std::wstring& markedText, bool handled);
+    void ApplyEdit(TfEditCookie ec, ITfContext* pic, const IpcKeyResponse& resp);
     void FillCaretRect(TfEditCookie ec, ITfContext* pic, IpcKeyRequest& req);
+    void FillTextContext(TfEditCookie ec, ITfContext* pic, IpcKeyRequest& req, bool wide);
     void EndCompositionKeepingText(TfEditCookie ec);
     bool HasComposition() const { return _composition != nullptr; }
     void ClearMarkedAttribute(TfEditCookie ec, ITfContext* pic, ITfRange* range);
@@ -63,6 +63,9 @@ private:
     IpcKeyRequest BuildRequest(WPARAM vk) const;
     void SetMarkedAttribute(TfEditCookie ec, ITfContext* pic, ITfRange* range, bool on);
     void RequestEndComposition();
+    void ApplyCommitAndMarked(TfEditCookie ec, ITfContext* pic, const std::wstring& commitText,
+                              const std::wstring& markedText, bool handled);
+    bool ApplyVerifiedReplace(TfEditCookie ec, ITfContext* pic, const IpcKeyResponse& resp);
 
     LONG _refCount = 1;
     ITfThreadMgr* _threadMgr = nullptr;
