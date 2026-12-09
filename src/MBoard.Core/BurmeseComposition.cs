@@ -4,236 +4,268 @@ namespace MBoard.Core;
 
 /// <summary>
 /// Myanmar Unicode syllable composition engine for Pyidaungsu MM on Windows.
-/// Handles preposed ေ reordering, kinzi (င်္), virama stacking (္), canonical medial/vowel/tone ordering,
+/// Faithful C# port of mboard-mac <c>MBoard/Core/BurmeseComposition.swift</c> so both platforms
+/// produce identical text: preposed ေ reordering, kinzi (င်္), virama stacking (္), conflicting-mark
+/// replacement (e.g. ိ → ီ), canonical medial/vowel/tone ordering, ဈ / ဩ / ဪ shortcuts,
 /// and automatic tall-aa (ါ) vs round-aa (ာ) selection on the desktop 'm' key.
 /// Based on MBoard Core by Ei Maung (https://github.com/eimg/mboard).
+/// Only the current segment belongs to the keyboard; the caller flushes at syllable boundaries.
 /// </summary>
 public sealed class BurmeseComposition
 {
-    private const char Virama = '\u1039';   // ္
-    private const char Asat = '\u103A';     // ်
-    private const char ESign = '\u1031';    // ေ
-    private const char TallAa = '\u102B';   // ါ
-    private const char RoundAa = '\u102C';  // ာ
-    private const char Zwnj = '\u200C';
+    private const char Virama = '္';   // ္
+    private const char Asat = '်';     // ်
+    private const char ESign = 'ေ';    // ေ
+    private const char Zwnj = '‌';
+    private const string UnboundE = "‌ေ";
 
-    // Consonants that take tall-aa (ါ) when un-medialized (standard Myanmar Unicode rule)
-    private static readonly HashSet<char> TallAaConsonants = new()
+    // Only the marks in the current editable run can replace one another.
+    private const string EditableMarks = "ျြွှိီုူဲံ့ေ်";
+
+    private static readonly HashSet<char> TallAaBases = new() { 'ခ', 'ဂ', 'င', 'ဒ', 'ပ', 'ဝ' };
+
+    private string _text = string.Empty;
+
+    public bool IsEmpty => _text.Length == 0;
+
+    /// <summary>Raw text including the internal ZWNJ placeholder used for an unbound preposed ေ.</summary>
+    public string Text => _text;
+
+    /// <summary>Text to show / commit (ZWNJ placeholder removed).</summary>
+    public string FinalizedText => _text.Replace(Zwnj.ToString(), string.Empty);
+
+    public bool IsSingleBase => _text.Length == 1 && IsBase(_text[0]);
+
+    public void Clear() => _text = string.Empty;
+
+    public static bool CanCompose(string key)
     {
-        'ခ', 'ဂ', 'င', 'ဒ', 'ပ', 'ဝ'
-    };
-
-    private string _raw = string.Empty;
-
-    public bool IsEmpty => string.IsNullOrEmpty(_raw);
-    public string Text => _raw;
-    public string FinalizedText => _raw.Replace(Zwnj.ToString(), string.Empty);
-
-    public void Clear() => _raw = string.Empty;
+        if (string.IsNullOrEmpty(key)) return false;
+        char c = key[0];
+        return (c >= 'က' && c <= 'ဿ') || (c >= 'ၐ' && c <= 'ၙ');
+    }
 
     public bool StartsNewSegment(string key)
     {
-        if (string.IsNullOrEmpty(_raw) || string.IsNullOrEmpty(key))
-            return false;
-
-        char first = key[0];
-        if (first == ESign)
-            return _raw[^1] != Virama;
-
-        if (!IsBase(first))
-            return false;
-
-        // If waiting for a consonant after preposed ေ, virama ္, or kinzi+ေ, stay in same segment
-        if (_raw == $"{Zwnj}{ESign}" || _raw == ESign.ToString())
-            return false;
-        if (_raw[^1] == Virama)
-            return false;
-        if (_raw.EndsWith($"{Virama}{ESign}", StringComparison.Ordinal))
-            return false;
-        if (HasPendingStackBase(_raw))
-            return false;
-
-        return true;
+        if (_text.Length == 0 || string.IsNullOrEmpty(key)) return false;
+        if (key == ESign.ToString()) return _text[^1] != Virama;
+        if (!IsBase(key[0])) return false;
+        return _text != UnboundE && _text[^1] != Virama && !_text.EndsWith("္ေ", StringComparison.Ordinal);
     }
 
-    public void Append(string piece)
+    public void Append(string key)
     {
-        if (string.IsNullOrEmpty(piece)) return;
+        if (string.IsNullOrEmpty(key)) return;
 
-        // Handle virama: if preceded by base + ေ (e.g. လိမေ + ္ or ဣနေ + ္), defer ေ until stacked consonant arrives
-        if (piece == Virama.ToString())
+        if (key == ESign.ToString())
         {
-            if (_raw.Length >= 2 && _raw[^1] == ESign && IsBase(_raw[^2]))
+            if (_text.EndsWith("င်္", StringComparison.Ordinal))
             {
-                char baseChar = _raw[^2];
-                _raw = _raw[..^2] + $"{Zwnj}{ESign}{baseChar}{Virama}";
-                return;
+                _text += ESign;
             }
-            _raw += Virama;
+            else if (_text.Length >= 2 && _text[^1] == Virama && IsBase(_text[^2]))
+            {
+                char b = _text[^2];
+                ReplaceSuffix(2, $"{Zwnj}{ESign}{b}{Virama}");
+            }
+            else
+            {
+                _text += UnboundE;
+            }
             return;
         }
 
-        // Preposed ေ before consonant
-        if (piece == ESign.ToString())
+        if (key.Length > 1 && _text == UnboundE && IsBase(key[0]))
         {
-            if (string.IsNullOrEmpty(_raw))
-            {
-                _raw = $"{Zwnj}{ESign}";
-                return;
-            }
-            // Virama followed by ေ (e.g. သင်္ဘော or လိမ္မော် typed with ေ before stacked consonant)
-            if (_raw[^1] == Virama)
-            {
-                _raw += ESign;
-                return;
-            }
-            // Already has base consonant: insert ေ in canonical position
-            _raw = NormalizeSyllable(_raw + ESign);
+            _text = key + ESign;
             return;
         }
 
-        // Base consonant arriving after preposed ေ, kinzi+ေ, or pending pre-stack (\u200C + ေ + base + ္)
-        if (IsBase(piece[0]))
+        // A multi-char shortcut at a pending stack is a literal key. Only tapping one base
+        // completes the prebase stack transformation.
+        if (key.Length > 1 && PendingStackBase() is not null)
         {
-            if (_raw == $"{Zwnj}{ESign}" || _raw == ESign.ToString())
-            {
-                _raw = piece + ESign;
-                return;
-            }
-            if (_raw.EndsWith($"{Virama}{ESign}", StringComparison.Ordinal))
-            {
-                // Move ေ after the stacked consonant: e.g. င်္ေ + ဘ -> င်္ဘေ
-                _raw = _raw[..^1] + piece + ESign;
-                return;
-            }
-            if (HasPendingStackBase(_raw))
-            {
-                char baseChar = _raw[^2];
-                _raw = _raw[..^4] + $"{baseChar}{Virama}{piece}{ESign}";
-                return;
-            }
-            _raw += piece;
+            _text += key;
             return;
         }
 
-        // Medial / vowel / tone / asat: append and normalize canonical Myanmar Unicode order
-        _raw = NormalizeSyllable(_raw + piece);
+        foreach (char c in key)
+            AppendScalar(c);
+    }
+
+    private void AppendScalar(char scalar)
+    {
+        bool isBase = IsBase(scalar);
+
+        if (isBase && _text == UnboundE)
+        {
+            _text = (scalar == 'ဥ' ? "ဉ" : scalar.ToString()) + ESign;
+            return;
+        }
+        if (isBase && _text.EndsWith("္ေ", StringComparison.Ordinal))
+        {
+            ReplaceSuffix(1, $"{scalar}{ESign}");
+            return;
+        }
+        if (scalar == Virama && _text.Length >= 2 && _text[^1] == ESign && IsBase(_text[^2]))
+        {
+            char b = _text[^2];
+            ReplaceSuffix(2, $"{Zwnj}{ESign}{b}{Virama}");
+            return;
+        }
+        if (isBase && PendingStackBase() is char pending)
+        {
+            ReplaceSuffix(4, $"{pending}{Virama}{scalar}{ESign}");
+            return;
+        }
+        if (_text == "ဥ")
+        {
+            if (scalar is 'ိ' or 'ီ') { _text = "ဦ"; return; }
+            if ("ျြွှဲါာ္်".Contains(scalar)) _text = "ဉ";
+        }
+
+        // An unbound sequence has no syllable to reorder.
+        if (_text.Length == 0 || !IsBase(_text[0]))
+        {
+            _text += scalar;
+            return;
+        }
+
+        bool medial = scalar >= 'ျ' && scalar <= 'ှ';
+        bool closed = _text.Contains('ါ') || _text.Contains('ာ')
+            || _text.Contains("့်", StringComparison.Ordinal) || _text.Contains("့့", StringComparison.Ordinal);
+        bool endsSpelling = _text.EndsWith("့်", StringComparison.Ordinal) || _text.EndsWith("့့", StringComparison.Ordinal);
+
+        if ((closed && !medial) || endsSpelling)
+        {
+            _text += scalar;
+        }
+        else
+        {
+            var sb = new StringBuilder(_text);
+            string? conflicts = ReplacedMarks(scalar);
+            if (conflicts is not null)
+            {
+                int index = sb.Length;
+                while (index > 0)
+                {
+                    int prev = index - 1;
+                    char mark = sb[prev];
+                    if (!EditableMarks.Contains(mark)) break;
+                    if (conflicts.Contains(mark)) sb.Remove(prev, 1);
+                    index = prev;
+                }
+            }
+            int position = sb.Length;
+            while (position > 0 && MovesBefore(scalar, sb[position - 1]))
+                position--;
+            sb.Insert(position, scalar);
+            _text = sb.ToString();
+        }
+
+        // These key sequences denote individual Myanmar letters in MyanSan.
+        if (scalar is 'ျ' or 'ြ')
+        {
+            char b = scalar == 'ျ' ? 'စ' : 'သ';
+            int index = _text.LastIndexOf(scalar);
+            if (index > 0 && _text[index - 1] == b)
+            {
+                char letter = scalar == 'ျ' ? 'ဈ' : 'ဩ';
+                _text = _text[..(index - 1)] + letter + _text[(index + 1)..];
+            }
+        }
+        else if (scalar == Asat && _text.EndsWith("ဩော်", StringComparison.Ordinal))
+        {
+            ReplaceSuffix(4, "ဪ");
+        }
+    }
+
+    /// <summary>
+    /// A trailing sign outside the editable run seals the characters before it.
+    /// The virama and prebase vowel can still participate in stacking.
+    /// </summary>
+    public bool CanStillChangeTail
+    {
+        get
+        {
+            if (_text.Length == 0) return false;
+            char first = _text[0], last = _text[^1];
+            if (!IsBase(first) && last != ESign && last != Virama && !IsBase(last)) return false;
+            if (IsBase(last) || last == Virama || PendingStackBase() is not null) return true;
+            return EditableMarks.Contains(last) || last == 'ါ' || last == 'ာ';
+        }
     }
 
     public void AppendDesktopM()
     {
-        // Choose tall-aa (ါ) if the effective consonant is in TallAaConsonants and has no blocking medial (ျ/ြ/ွ/ှ)
-        char aa = ShouldUseTallAa(_raw) ? TallAa : RoundAa;
-        Append(aa.ToString());
+        // ဒ္ဒ / ဒ္ဓ (+ optional ေ) take tall ါ (Pyidaungsu MM R41–R42)
+        string check = _text.EndsWith(ESign) ? _text[..^1] : _text;
+        if (check.Length >= 3 && check[^3] == 'ဒ' && check[^2] == Virama && (check[^1] == 'ဒ' || check[^1] == 'ဓ'))
+        {
+            Append("ါ");
+            return;
+        }
+        if (check.Length > 0 && TallAaBases.Contains(check[^1]))
+        {
+            int n = check.Length;
+            char? prev = n >= 2 ? check[n - 2] : null;
+            char? prevPrev = n >= 3 ? check[n - 3] : null;
+            // Subscripted under virama (e.g. က္ခာ) uses round ာ, whereas kinzi (င်္ဂါ) uses tall ါ
+            bool isSubscripted = prev == Virama && prevPrev != Asat;
+            if (!isSubscripted)
+            {
+                Append("ါ");
+                return;
+            }
+        }
+        Append("ာ");
     }
 
     public void Backspace()
     {
-        if (string.IsNullOrEmpty(_raw)) return;
-        _raw = _raw[..^1];
-        if (_raw == Zwnj.ToString())
-            _raw = string.Empty;
+        if (_text.Length == 0) return;
+        if (_text == UnboundE || _text == "၎င်း")
+        {
+            _text = string.Empty;
+            return;
+        }
+        _text = _text[..^1];
+        if (_text == Zwnj.ToString()) _text = string.Empty;
     }
 
-    private static bool IsBase(char c) => (c >= '\u1000' && c <= '\u102A') || c == '\u103F';
-
-    private static bool HasPendingStackBase(string s) =>
-        s.Length >= 4 && s[^4] == Zwnj && s[^3] == ESign && IsBase(s[^2]) && s[^1] == Virama;
-
-    private static bool ShouldUseTallAa(string syllable)
+    private char? PendingStackBase()
     {
-        // Strip optional trailing ေ for stack check
-        string check = syllable.EndsWith(ESign) ? syllable[..^1] : syllable;
-
-        // ဒ္ဒ / ဒ္ဓ (+ optional ေ) take tall ါ (Pyidaungsu MM R41–R42)
-        if (check.Length >= 3 && check[^3] == 'ဒ' && check[^2] == Virama && (check[^1] == 'ဒ' || check[^1] == 'ဓ'))
-            return true;
-
-        // Find the last base consonant (after any virama/kinzi) and check if blocking medials exist after it
-        int lastBaseIdx = -1;
-        for (int i = 0; i < syllable.Length; i++)
-        {
-            if (IsBase(syllable[i]))
-            {
-                // Skip င if it is part of kinzi င်္
-                if (syllable[i] == 'င' && i + 2 < syllable.Length && syllable[i + 1] == Asat && syllable[i + 2] == Virama)
-                {
-                    i += 2;
-                    continue;
-                }
-                lastBaseIdx = i;
-            }
-        }
-        if (lastBaseIdx < 0) return false;
-        char baseChar = syllable[lastBaseIdx];
-        if (!TallAaConsonants.Contains(baseChar)) return false;
-
-        // Subscripted under virama (e.g. က္ခာ) uses round ာ, whereas kinzi (င်္ဂါ) uses tall ါ
-        bool isSubscripted = lastBaseIdx >= 1 && syllable[lastBaseIdx - 1] == Virama
-            && !(lastBaseIdx >= 2 && syllable[lastBaseIdx - 2] == Asat);
-        if (isSubscripted) return false;
-
-        // If ျ (103B), ြ (103C), ွ (103D), or ှ (103E) is present after the base consonant, use round ာ
-        for (int i = lastBaseIdx + 1; i < syllable.Length; i++)
-        {
-            char c = syllable[i];
-            if (c is '\u103B' or '\u103C' or '\u103D' or '\u103E')
-                return false;
-        }
-        return true;
+        if (_text.Length < 4) return null;
+        if (_text[^4] == Zwnj && _text[^3] == ESign && IsBase(_text[^2]) && _text[^1] == Virama)
+            return _text[^2];
+        return null;
     }
 
-    /// <summary>
-    /// Canonical Myanmar Unicode ordering for trailing marks after the last base consonant:
-    /// Medials (ျ 103B, ြ 103C, ွ 103D, ှ 103E) -> ေ (1031) -> ိ/ီ (102D/102E) -> ု/ူ (102F/1030)
-    /// -> ါ/ာ (102B/102C) -> ဲ (1032) -> ံ (1036) -> ် (103A) -> ့ (1037) -> း (1038)
-    /// </summary>
-    private static string NormalizeSyllable(string s)
+    private void ReplaceSuffix(int count, string replacement) => _text = _text[..^count] + replacement;
+
+    private static bool IsBase(char c) => (c >= 'က' && c <= 'ဪ') || c == 'ဿ';
+
+    private static string? ReplacedMarks(char incoming) => incoming switch
     {
-        // Find start of trailing combining marks after the last base consonant
-        int split = s.Length;
-        for (int i = s.Length - 1; i >= 0; i--)
-        {
-            if (IsBase(s[i]) || s[i] == Virama || s[i] == Zwnj)
-            {
-                split = i + 1;
-                break;
-            }
-        }
-        if (split >= s.Length - 1) return s;
+        'ျ' or 'ြ' or 'ွ' or 'ှ' => incoming.ToString(),
+        'ိ' or 'ီ' => "ိီဲ်",
+        'ု' or 'ူ' => "ုူ",
+        'ဲ' or '်' => "ိီဲံ်",
+        'ံ' => "ဲံ်",
+        _ => null
+    };
 
-        string head = s[..split];
-        char[] tail = s[split..].ToCharArray();
-
-        // Stable sort by Myanmar Unicode canonical rank
-        var indexed = tail.Select((ch, idx) => (ch, idx, rank: MarkRank(ch))).ToList();
-        indexed.Sort((a, b) => a.rank != b.rank ? a.rank.CompareTo(b.rank) : a.idx.CompareTo(b.idx));
-
-        var sb = new StringBuilder(head.Length + tail.Length);
-        sb.Append(head);
-        foreach (var item in indexed)
-            sb.Append(item.ch);
-        return sb.ToString();
-    }
-
-    private static int MarkRank(char c) => c switch
+    private static bool MovesBefore(char incoming, char previous) => incoming switch
     {
-        '\u103B' => 10, // ျ
-        '\u103C' => 11, // ြ
-        '\u103D' => 12, // ွ
-        '\u103E' => 13, // ှ
-        '\u1031' => 20, // ေ
-        '\u102D' => 30, // ိ
-        '\u102E' => 31, // ီ
-        '\u102F' => 32, // ု
-        '\u1030' => 33, // ူ
-        '\u102B' => 40, // ါ
-        '\u102C' => 41, // ာ
-        '\u1032' => 50, // ဲ
-        '\u1036' => 60, // ံ
-        '\u103A' => 70, // ် (asat)
-        '\u1037' => 80, // ့ (dot below)
-        '\u1038' => 90, // း (visarga)
-        _ => 100
+        'ျ' => "ြွှေိီုူဲံ့ါာ".Contains(previous),
+        'ြ' => "ွှေိီုူဲံ့ါာ".Contains(previous),
+        'ွ' => "ှေိီုူဲံ့ါာ".Contains(previous),
+        'ှ' => "ေိီုူဲံ့ါာ်".Contains(previous),
+        'ိ' or 'ီ' => "ုူံ့".Contains(previous),
+        'ု' or 'ူ' => "ဲံ့".Contains(previous),
+        'ဲ' or 'ံ' => previous == '့',
+        '့' => previous == '်',
+        '်' => "ျြွေုူ".Contains(previous),
+        _ => false
     };
 }

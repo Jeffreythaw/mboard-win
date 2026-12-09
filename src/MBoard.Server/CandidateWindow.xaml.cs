@@ -4,6 +4,12 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using MBoard.Core;
+// Explicit aliases: the project enables both WPF and WinForms, so these names must never resolve to System.Drawing.
+using Brushes = System.Windows.Media.Brushes;
+using Color = System.Windows.Media.Color;
+using FontFamily = System.Windows.Media.FontFamily;
+using HorizontalAlignment = System.Windows.HorizontalAlignment;
+using VerticalAlignment = System.Windows.VerticalAlignment;
 
 namespace MBoard.Server;
 
@@ -44,7 +50,30 @@ public partial class CandidateWindow : Window
         };
     }
 
-    public void ShowCandidates(IReadOnlyList<SuggestionItem> items, int screenX, int screenY, int? selectedIndex)
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT pt);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+
+    private static readonly IntPtr HWND_TOPMOST = new(-1);
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private const uint SWP_SHOWWINDOW = 0x0040;
+
+    /// <param name="caretLeft">Composition / caret left edge in physical screen pixels (from TSF GetTextExt).</param>
+    /// <param name="caretBottom">Bottom of the caret line in physical screen pixels.</param>
+    /// <param name="caretHeight">Line height in physical pixels, used to flip the popup above the line near the screen bottom.</param>
+    public void ShowCandidates(IReadOnlyList<SuggestionItem> items, int caretLeft, int caretBottom, int caretHeight, int? selectedIndex)
     {
         _items = items;
         _selectedIndex = selectedIndex;
@@ -122,14 +151,41 @@ public partial class CandidateWindow : Window
             RowsPanel.Children.Add(border);
         }
 
-        // Convert physical screen pixels to WPF DIPs
-        var source = PresentationSource.FromVisual(this);
-        double dpiX = source?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
-        double dpiY = source?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
-
-        Left = screenX * dpiX;
-        Top = (screenY + 26) * dpiY;
-
         if (!IsVisible) Show();
+        UpdateLayout();
+        PlaceNearCaret(caretLeft, caretBottom, caretHeight);
+    }
+
+    /// <summary>
+    /// Position in physical pixels with SetWindowPos (works on mixed-DPI multi-monitor setups),
+    /// keep the popup on the caret's monitor and flip it above the line when there is no room below.
+    /// Falls back to the mouse position only when the app reported no caret at all.
+    /// </summary>
+    private void PlaceNearCaret(int caretLeft, int caretBottom, int caretHeight)
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+
+        if (caretLeft == 0 && caretBottom == 0 && GetCursorPos(out var pt))
+        {
+            caretLeft = pt.X;
+            caretBottom = pt.Y + 20;
+        }
+
+        GetWindowRect(hwnd, out var wr);
+        int width = Math.Max(1, wr.Right - wr.Left);
+        int height = Math.Max(1, wr.Bottom - wr.Top);
+
+        var screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(caretLeft, Math.Max(caretBottom - 1, 0)));
+        var area = screen.WorkingArea; // physical pixels
+
+        int x = caretLeft - 6;
+        int y = caretBottom + 4;
+        if (y + height > area.Bottom)
+            y = caretBottom - Math.Max(caretHeight, 16) - height - 4;
+        x = Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - width));
+        y = Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - height));
+
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }

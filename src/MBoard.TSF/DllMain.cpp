@@ -5,8 +5,8 @@
 #include <olectl.h>
 #include <string>
 
-static HINSTANCE g_hInst = nullptr;
-static LONG g_dllRefCount = 0;
+HINSTANCE g_hInst = nullptr;
+LONG g_dllRefCount = 0;
 
 class MBoardClassFactory : public IClassFactory {
 public:
@@ -20,8 +20,9 @@ public:
         *ppvObj = nullptr;
         return E_NOINTERFACE;
     }
-    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&g_dllRefCount); }
-    STDMETHODIMP_(ULONG) Release() override { return InterlockedDecrement(&g_dllRefCount); }
+    // Static object: reference counting is a no-op (LockServer keeps the DLL loaded).
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
 
     STDMETHODIMP CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppvObj) override {
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
@@ -62,6 +63,14 @@ static std::wstring GuidToString(REFGUID guid) {
     return buf;
 }
 
+// Keyboard TIP + underline provider + works in Store/UWP apps + shown in the taskbar input switcher.
+static const GUID* const kCategories[] = {
+    &MBOARD_TFCAT_TIP_KEYBOARD,
+    &MBOARD_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    &MBOARD_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    &MBOARD_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+};
+
 STDAPI DllRegisterServer() {
     wchar_t modulePath[MAX_PATH] = {};
     GetModuleFileNameW(g_hInst, modulePath, MAX_PATH);
@@ -80,30 +89,42 @@ STDAPI DllRegisterServer() {
         RegCloseKey(hKey);
     }
 
+    HRESULT hrProfile = E_FAIL;
     ITfInputProcessorProfileMgr* profileMgr = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
                                    IID_ITfInputProcessorProfileMgr, (void**)&profileMgr)) && profileMgr) {
-        profileMgr->RegisterProfile(
+        // Icon: resource IDI_MBOARD in this DLL (negative index = resource id), shown in the input switcher.
+        hrProfile = profileMgr->RegisterProfile(
             CLSID_MBoardTextService,
             MBOARD_LANGID,
             GUID_MBoardProfile,
             MBOARD_DESC, (ULONG)wcslen(MBOARD_DESC),
             modulePath, (ULONG)wcslen(modulePath),
-            0, nullptr, 0, TRUE, 0
+            (UINT)-IDI_MBOARD, nullptr, 0, TRUE, 0
         );
         profileMgr->Release();
     }
+    if (FAILED(hrProfile)) return hrProfile;
 
     ITfCategoryMgr* catMgr = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
                                    IID_ITfCategoryMgr, (void**)&catMgr)) && catMgr) {
-        catMgr->RegisterCategory(CLSID_MBoardTextService, GUID_TFCAT_TIP_KEYBOARD, CLSID_MBoardTextService);
+        for (const GUID* cat : kCategories)
+            catMgr->RegisterCategory(CLSID_MBoardTextService, *cat, CLSID_MBoardTextService);
         catMgr->Release();
     }
     return S_OK;
 }
 
 STDAPI DllUnregisterServer() {
+    ITfCategoryMgr* catMgr = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_ITfCategoryMgr, (void**)&catMgr)) && catMgr) {
+        for (const GUID* cat : kCategories)
+            catMgr->UnregisterCategory(CLSID_MBoardTextService, *cat, CLSID_MBoardTextService);
+        catMgr->Release();
+    }
+
     ITfInputProcessorProfileMgr* profileMgr = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
                                    IID_ITfInputProcessorProfileMgr, (void**)&profileMgr)) && profileMgr) {

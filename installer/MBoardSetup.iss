@@ -3,7 +3,7 @@
 ; installs the Masterpiece Yay Chan Zin Burmese font, and configures optional auto-start.
 
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.5.0"
 #endif
 
 #ifndef DistDir
@@ -46,7 +46,9 @@ Name: "autostart"; Description: "Start MBoard automatically when Windows starts"
 
 [Files]
 ; Self-contained .NET 8 Server + TSF COM DLL + resources
-Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#DistDir}\*"; Excludes: "MBoardTSF.dll"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; The TSF DLL is loaded inside every running app: if it is in use, replace it at the next restart instead of failing
+Source: "{#DistDir}\MBoardTSF.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 ; Install Burmese candidate popup font into Windows Fonts
 Source: "..\resources\MasterpieceYayChanZin.ttf"; DestDir: "{autofonts}"; FontInstall: "Masterpiece Yay Chan Zin"; Flags: onlyifdoesntexist uninsneveruninstall
 

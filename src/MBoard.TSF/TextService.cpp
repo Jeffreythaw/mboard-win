@@ -1,21 +1,35 @@
 #include "TextService.h"
+#include "DisplayAttribute.h"
+#include "Guids.h"
 #include "IpcClient.h"
 
 namespace {
 
-class MBoardEditSession : public ITfEditSession {
+bool IsModifierKey(WPARAM vk) {
+    switch (vk) {
+    case VK_SHIFT: case VK_CONTROL: case VK_MENU:
+    case VK_LSHIFT: case VK_RSHIFT: case VK_LCONTROL: case VK_RCONTROL: case VK_LMENU: case VK_RMENU:
+    case VK_CAPITAL: case VK_NUMLOCK: case VK_SCROLL:
+    case VK_LWIN: case VK_RWIN: case VK_APPS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool KeyDown(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
+
+// Base for the small ref-counted edit sessions below.
+class EditSessionBase : public ITfEditSession {
 public:
-    MBoardEditSession(MBoardTextService* svc, ITfContext* ctx, std::wstring commit, std::wstring marked)
-        : _svc(svc), _ctx(ctx), _commit(std::move(commit)), _marked(std::move(marked))
-    {
+    EditSessionBase(MBoardTextService* svc, ITfContext* ctx) : _svc(svc), _ctx(ctx) {
         _svc->AddRef();
         _ctx->AddRef();
     }
-    ~MBoardEditSession() {
+    virtual ~EditSessionBase() {
         _ctx->Release();
         _svc->Release();
     }
-
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override {
         if (!ppvObj) return E_INVALIDARG;
         if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfEditSession)) {
@@ -33,23 +47,97 @@ public:
         return r;
     }
 
+protected:
+    LONG _ref = 1;
+    MBoardTextService* _svc;
+    ITfContext* _ctx;
+};
+
+// Synchronous key session: read the caret rect, ask the engine, apply the result — all under one document lock,
+// so the popup is placed at the real text caret and commit text lands before the app sees a passed-through key.
+class KeyEditSession : public EditSessionBase {
+public:
+    KeyEditSession(MBoardTextService* svc, ITfContext* ctx, const IpcKeyRequest& req)
+        : EditSessionBase(svc, ctx), _req(req) {}
+
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
-        _svc->ApplyEdit(ec, _ctx, _commit, _marked);
+        _svc->FillCaretRect(ec, _ctx, _req);
+        response = IpcClient::Send(_req);
+        if (!response.ok) return S_OK;
+        if (!response.commitText.empty() || !response.markedText.empty() || _svc->HasComposition())
+            _svc->ApplyEdit(ec, _ctx, response.commitText, response.markedText, response.handled);
+        return S_OK;
+    }
+
+    IpcKeyResponse response;
+
+private:
+    IpcKeyRequest _req;
+};
+
+// Asynchronous fallback used when the app refuses a synchronous lock.
+class ApplyEditSession : public EditSessionBase {
+public:
+    ApplyEditSession(MBoardTextService* svc, ITfContext* ctx, std::wstring commit, std::wstring marked, bool handled)
+        : EditSessionBase(svc, ctx), _commit(std::move(commit)), _marked(std::move(marked)), _handled(handled) {}
+
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override {
+        _svc->ApplyEdit(ec, _ctx, _commit, _marked, _handled);
         return S_OK;
     }
 
 private:
-    LONG _ref = 1;
-    MBoardTextService* _svc;
-    ITfContext* _ctx;
     std::wstring _commit;
     std::wstring _marked;
+    bool _handled;
+};
+
+// Ends a composition we already handed off (focus change / deactivation). Owns one reference to it.
+class EndCompositionEditSession : public EditSessionBase {
+public:
+    EndCompositionEditSession(MBoardTextService* svc, ITfContext* ctx, ITfComposition* composition)
+        : EditSessionBase(svc, ctx), _composition(composition) {}
+    ~EndCompositionEditSession() override {
+        if (_composition) _composition->Release();
+    }
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override {
+        if (!_composition) return S_OK;
+        ITfRange* range = nullptr;
+        if (SUCCEEDED(_composition->GetRange(&range)) && range) {
+            _svc->ClearMarkedAttribute(ec, _ctx, range);
+            range->Release();
+        }
+        _composition->EndComposition(ec);
+        return S_OK;
+    }
+
+private:
+    ITfComposition* _composition;
 };
 
 } // namespace
 
-MBoardTextService::MBoardTextService() = default;
-MBoardTextService::~MBoardTextService() { Deactivate(); }
+void FillCaretFromGuiThread(IpcKeyRequest& req) {
+    GUITHREADINFO gti = {};
+    gti.cbSize = sizeof(gti);
+    HWND fg = GetForegroundWindow();
+    DWORD tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    if (GetGUIThreadInfo(tid, &gti) && gti.hwndCaret) {
+        POINT pt = { gti.rcCaret.left, gti.rcCaret.bottom };
+        ClientToScreen(gti.hwndCaret, &pt);
+        req.caretX = pt.x;
+        req.caretY = pt.y;
+        int h = gti.rcCaret.bottom - gti.rcCaret.top;
+        req.caretHeight = h > 0 ? h : 20;
+    }
+    // Otherwise leave 0,0: the server falls back to the mouse position.
+}
+
+MBoardTextService::MBoardTextService() { InterlockedIncrement(&g_dllRefCount); }
+MBoardTextService::~MBoardTextService() {
+    Deactivate();
+    InterlockedDecrement(&g_dllRefCount);
+}
 
 STDMETHODIMP MBoardTextService::QueryInterface(REFIID riid, void** ppvObj) {
     if (!ppvObj) return E_INVALIDARG;
@@ -59,6 +147,10 @@ STDMETHODIMP MBoardTextService::QueryInterface(REFIID riid, void** ppvObj) {
         *ppvObj = static_cast<ITfKeyEventSink*>(this);
     } else if (IsEqualIID(riid, IID_ITfCompositionSink)) {
         *ppvObj = static_cast<ITfCompositionSink*>(this);
+    } else if (IsEqualIID(riid, IID_ITfDisplayAttributeProvider)) {
+        *ppvObj = static_cast<ITfDisplayAttributeProvider*>(this);
+    } else if (IsEqualIID(riid, IID_ITfThreadMgrEventSink)) {
+        *ppvObj = static_cast<ITfThreadMgrEventSink*>(this);
     } else {
         *ppvObj = nullptr;
         return E_NOINTERFACE;
@@ -79,34 +171,88 @@ STDMETHODIMP MBoardTextService::Activate(ITfThreadMgr* ptim, TfClientId tid) {
 }
 
 STDMETHODIMP MBoardTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) {
+    if (!ptim) return E_INVALIDARG;
     _threadMgr = ptim;
-    if (_threadMgr) _threadMgr->AddRef();
+    _threadMgr->AddRef();
     _clientId = tid;
 
     ITfKeystrokeMgr* keyMgr = nullptr;
-    if (_threadMgr && SUCCEEDED(_threadMgr->QueryInterface(IID_ITfKeystrokeMgr, (void**)&keyMgr))) {
-        keyMgr->AdviseKeyEventSink(_clientId, static_cast<ITfKeyEventSink*>(this), TRUE);
+    if (SUCCEEDED(_threadMgr->QueryInterface(IID_ITfKeystrokeMgr, (void**)&keyMgr)) && keyMgr) {
+        _keySinkAdvised = SUCCEEDED(keyMgr->AdviseKeyEventSink(_clientId, static_cast<ITfKeyEventSink*>(this), TRUE));
         keyMgr->Release();
     }
+
+    ITfSource* source = nullptr;
+    if (SUCCEEDED(_threadMgr->QueryInterface(IID_ITfSource, (void**)&source)) && source) {
+        if (FAILED(source->AdviseSink(IID_ITfThreadMgrEventSink, static_cast<ITfThreadMgrEventSink*>(this), &_threadMgrSinkCookie)))
+            _threadMgrSinkCookie = TF_INVALID_COOKIE;
+        source->Release();
+    }
+
+    ITfCategoryMgr* catMgr = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr, (void**)&catMgr)) && catMgr) {
+        catMgr->RegisterGUID(GUID_MBoardDisplayAttributeInput, &_markedAttrAtom);
+        catMgr->Release();
+    }
+
+    // Start the engine if nobody has yet (e.g. autostart disabled): no more "keyboard silently does nothing".
+    IpcClient::EnsureServerRunning(g_hInst);
     return S_OK;
 }
 
 STDMETHODIMP MBoardTextService::Deactivate() {
-    if (_composition) {
-        _composition->Release();
-        _composition = nullptr;
-    }
+    if (_composition) RequestEndComposition(); // must run before _clientId is cleared
     if (_threadMgr) {
-        ITfKeystrokeMgr* keyMgr = nullptr;
-        if (SUCCEEDED(_threadMgr->QueryInterface(IID_ITfKeystrokeMgr, (void**)&keyMgr))) {
-            keyMgr->UnadviseKeyEventSink(_clientId);
-            keyMgr->Release();
+        if (_keySinkAdvised) {
+            ITfKeystrokeMgr* keyMgr = nullptr;
+            if (SUCCEEDED(_threadMgr->QueryInterface(IID_ITfKeystrokeMgr, (void**)&keyMgr)) && keyMgr) {
+                keyMgr->UnadviseKeyEventSink(_clientId);
+                keyMgr->Release();
+            }
+            _keySinkAdvised = false;
+        }
+        if (_threadMgrSinkCookie != TF_INVALID_COOKIE) {
+            ITfSource* source = nullptr;
+            if (SUCCEEDED(_threadMgr->QueryInterface(IID_ITfSource, (void**)&source)) && source) {
+                source->UnadviseSink(_threadMgrSinkCookie);
+                source->Release();
+            }
+            _threadMgrSinkCookie = TF_INVALID_COOKIE;
         }
         _threadMgr->Release();
         _threadMgr = nullptr;
+
+        if (!IpcClient::ServerLikelyDown()) {
+            IpcKeyRequest req;
+            req.action = "deactivate";
+            IpcClient::Send(req);
+        }
     }
     _clientId = TF_CLIENTID_NULL;
     return S_OK;
+}
+
+// ---------------- key handling
+
+bool MBoardTextService::WantsKey(WPARAM vk) const {
+    if (IsModifierKey(vk)) return false;              // never let Shift alone touch the composition
+    if (vk == MBOARD_VK_CANDIDATE_CLICK) return true;   // popup mouse click poke from the server
+    if (KeyDown(VK_CONTROL) || KeyDown(VK_MENU))
+        return _composition != nullptr;                 // commit before Ctrl+C / Alt+Tab …, otherwise hands off
+    if (IpcClient::ServerLikelyDown())
+        return _composition != nullptr;                 // server gone: type plain text
+    return true;
+}
+
+IpcKeyRequest MBoardTextService::BuildRequest(WPARAM vk) const {
+    IpcKeyRequest req;
+    req.action = "keydown";
+    req.vkCode = (int)vk;
+    req.shift = KeyDown(VK_SHIFT);
+    req.ctrl = KeyDown(VK_CONTROL);
+    req.alt = KeyDown(VK_MENU);
+    req.capsLock = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
+    return req;
 }
 
 STDMETHODIMP MBoardTextService::OnSetFocus(BOOL) { return S_OK; }
@@ -125,60 +271,171 @@ STDMETHODIMP MBoardTextService::OnPreservedKey(ITfContext*, REFGUID, BOOL* pfEat
 
 STDMETHODIMP MBoardTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
-    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-    if (ctrl || alt) {
-        *pfEaten = FALSE;
-        return S_OK;
-    }
-    // Let OnKeyDown decide via IPC for printable keys, Space, Backspace, Tab, Enter, Escape, Arrows
-    *pfEaten = TRUE;
+    if (IpcClient::ServerLikelyDown()) IpcClient::EnsureServerRunning(g_hInst);
+    *pfEaten = WantsKey(wParam) ? TRUE : FALSE;
     return S_OK;
 }
 
 STDMETHODIMP MBoardTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
-    IpcKeyRequest req;
-    req.action = "keydown";
-    req.vkCode = (int)wParam;
-    req.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    req.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    req.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    *pfEaten = FALSE;
+    if (!WantsKey(wParam)) return S_OK;
 
-    POINT pt = {};
-    GetCursorPos(&pt);
-    req.caretX = pt.x;
-    req.caretY = pt.y;
+    IpcKeyRequest req = BuildRequest(wParam);
+    IpcKeyResponse resp;
 
-    IpcKeyResponse resp = IpcClient::Send(req);
-    *pfEaten = resp.handled ? TRUE : FALSE;
-
-    if (pic && (!resp.commitText.empty() || !resp.markedText.empty() || _composition != nullptr)) {
-        auto* session = new MBoardEditSession(this, pic, resp.commitText, resp.markedText);
-        HRESULT hrSession = S_OK;
-        pic->RequestEditSession(_clientId, session, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
+    bool done = false;
+    if (pic) {
+        auto* session = new KeyEditSession(this, pic, req);
+        HRESULT hrSession = E_FAIL;
+        HRESULT hr = pic->RequestEditSession(_clientId, session, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
+        if (SUCCEEDED(hr) && SUCCEEDED(hrSession)) {
+            resp = session->response;
+            done = true;
+        }
         session->Release();
     }
+
+    if (!done) {
+        // No synchronous document lock: use the window caret, then apply asynchronously.
+        FillCaretFromGuiThread(req);
+        resp = IpcClient::Send(req);
+        if (resp.ok && pic && (!resp.commitText.empty() || !resp.markedText.empty() || _composition)) {
+            auto* apply = new ApplyEditSession(this, pic, resp.commitText, resp.markedText, resp.handled);
+            HRESULT hrSession = S_OK;
+            pic->RequestEditSession(_clientId, apply, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+            apply->Release();
+        }
+    }
+
+    if (!resp.ok) {
+        IpcClient::EnsureServerRunning(g_hInst);
+        *pfEaten = FALSE;
+        return S_OK;
+    }
+    *pfEaten = resp.handled ? TRUE : FALSE;
     return S_OK;
 }
 
+// ---------------- composition
+
 STDMETHODIMP MBoardTextService::OnCompositionTerminated(TfEditCookie, ITfComposition* pComposition) {
+    // The app ended our composition (mouse click elsewhere, focus change, …). The text stays in the
+    // document; tell the engine to forget its copy so it does not get committed twice.
     if (_composition && _composition == pComposition) {
         _composition->Release();
         _composition = nullptr;
     }
-    IpcKeyRequest req;
-    req.action = "commit";
-    IpcClient::Send(req);
+    if (!IpcClient::ServerLikelyDown()) {
+        IpcKeyRequest req;
+        req.action = "commit";
+        IpcClient::Send(req);
+    }
     return S_OK;
 }
 
-void MBoardTextService::ApplyEdit(TfEditCookie ec, ITfContext* pic, const std::wstring& commitText, const std::wstring& markedText) {
+void MBoardTextService::FillCaretRect(TfEditCookie ec, ITfContext* pic, IpcKeyRequest& req) {
+    ITfRange* range = nullptr;
+    if (_composition) {
+        _composition->GetRange(&range);
+    } else {
+        TF_SELECTION sel = {};
+        ULONG fetched = 0;
+        if (SUCCEEDED(pic->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched == 1)
+            range = sel.range; // owned reference
+    }
+
+    bool filled = false;
+    if (range) {
+        ITfContextView* view = nullptr;
+        if (SUCCEEDED(pic->GetActiveView(&view)) && view) {
+            RECT rc = {};
+            BOOL clipped = FALSE;
+            if (SUCCEEDED(view->GetTextExt(ec, range, &rc, &clipped)) && (rc.bottom > rc.top || rc.left != 0 || rc.top != 0)) {
+                req.caretX = rc.left;
+                req.caretY = rc.bottom;
+                req.caretHeight = rc.bottom > rc.top ? rc.bottom - rc.top : 20;
+                filled = true;
+            }
+            view->Release();
+        }
+        range->Release();
+    }
+    if (!filled) FillCaretFromGuiThread(req);
+}
+
+void MBoardTextService::SetMarkedAttribute(TfEditCookie ec, ITfContext* pic, ITfRange* range, bool on) {
+    if (_markedAttrAtom == TF_INVALID_GUIDATOM || !range) return;
+    ITfProperty* prop = nullptr;
+    if (FAILED(pic->GetProperty(MBOARD_PROP_ATTRIBUTE, &prop)) || !prop) return;
+    if (on) {
+        VARIANT var;
+        VariantInit(&var);
+        var.vt = VT_I4;
+        var.lVal = (LONG)_markedAttrAtom;
+        prop->SetValue(ec, range, &var);
+    } else {
+        prop->Clear(ec, range);
+    }
+    prop->Release();
+}
+
+void MBoardTextService::EndCompositionKeepingText(TfEditCookie ec) {
+    if (!_composition) return;
+    ITfRange* range = nullptr;
+    if (SUCCEEDED(_composition->GetRange(&range)) && range) {
+        ITfContext* ctx = nullptr;
+        if (SUCCEEDED(range->GetContext(&ctx)) && ctx) {
+            SetMarkedAttribute(ec, ctx, range, false);
+            ctx->Release();
+        }
+        range->Release();
+    }
+    _composition->EndComposition(ec);
+    if (_composition) { // EndComposition does not call OnCompositionTerminated for our own end
+        _composition->Release();
+        _composition = nullptr;
+    }
+}
+
+void MBoardTextService::RequestEndComposition() {
+    if (!_composition) return;
+    // Hand the composition to an async session right away so the next key (maybe in another
+    // field) never sees a stale composition from the previous document.
+    ITfComposition* composition = _composition;
+    _composition = nullptr;
+
+    ITfRange* range = nullptr;
+    ITfContext* ctx = nullptr;
+    if (SUCCEEDED(composition->GetRange(&range)) && range) {
+        range->GetContext(&ctx);
+        range->Release();
+    }
+    if (!ctx || _clientId == TF_CLIENTID_NULL) {
+        if (ctx) ctx->Release();
+        composition->Release();
+        return;
+    }
+    auto* session = new EndCompositionEditSession(this, ctx, composition); // takes the reference
+    HRESULT hrSession = S_OK;
+    ctx->RequestEditSession(_clientId, session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+    session->Release();
+    ctx->Release();
+}
+
+void MBoardTextService::ClearMarkedAttribute(TfEditCookie ec, ITfContext* pic, ITfRange* range) {
+    SetMarkedAttribute(ec, pic, range, false);
+}
+
+void MBoardTextService::ApplyEdit(TfEditCookie ec, ITfContext* pic, const std::wstring& commitText,
+                                  const std::wstring& markedText, bool handled) {
+    // 1. Commit text: replaces the current composition (or is inserted at the caret).
     if (!commitText.empty()) {
         if (_composition) {
             ITfRange* range = nullptr;
             if (SUCCEEDED(_composition->GetRange(&range)) && range) {
                 range->SetText(ec, 0, commitText.c_str(), (LONG)commitText.size());
+                SetMarkedAttribute(ec, pic, range, false);
                 range->Collapse(ec, TF_ANCHOR_END);
                 TF_SELECTION sel = {};
                 sel.range = range;
@@ -187,8 +444,10 @@ void MBoardTextService::ApplyEdit(TfEditCookie ec, ITfContext* pic, const std::w
                 range->Release();
             }
             _composition->EndComposition(ec);
-            _composition->Release();
-            _composition = nullptr;
+            if (_composition) {
+                _composition->Release();
+                _composition = nullptr;
+            }
         } else {
             ITfInsertAtSelection* insert = nullptr;
             if (SUCCEEDED(pic->QueryInterface(IID_ITfInsertAtSelection, (void**)&insert)) && insert) {
@@ -206,6 +465,7 @@ void MBoardTextService::ApplyEdit(TfEditCookie ec, ITfContext* pic, const std::w
         }
     }
 
+    // 2. Marked (composing) text: start a composition if needed and show it underlined.
     if (!markedText.empty()) {
         if (!_composition) {
             ITfContextComposition* ctxComp = nullptr;
@@ -225,22 +485,70 @@ void MBoardTextService::ApplyEdit(TfEditCookie ec, ITfContext* pic, const std::w
             ITfRange* range = nullptr;
             if (SUCCEEDED(_composition->GetRange(&range)) && range) {
                 range->SetText(ec, 0, markedText.c_str(), (LONG)markedText.size());
-                range->Collapse(ec, TF_ANCHOR_END);
-                TF_SELECTION sel = {};
-                sel.range = range;
-                sel.style.ase = TF_AE_NONE;
-                pic->SetSelection(ec, 1, &sel);
+                SetMarkedAttribute(ec, pic, range, true);
+                ITfRange* caret = nullptr;
+                if (SUCCEEDED(range->Clone(&caret)) && caret) {
+                    caret->Collapse(ec, TF_ANCHOR_END);
+                    TF_SELECTION sel = {};
+                    sel.range = caret;
+                    sel.style.ase = TF_AE_NONE;
+                    pic->SetSelection(ec, 1, &sel);
+                    caret->Release();
+                }
                 range->Release();
             }
         }
     } else if (_composition) {
-        ITfRange* range = nullptr;
-        if (SUCCEEDED(_composition->GetRange(&range)) && range) {
-            range->SetText(ec, 0, L"", 0);
-            range->Release();
+        if (handled) {
+            // Engine emptied the composition (e.g. Backspace over the last character): remove it.
+            ITfRange* range = nullptr;
+            if (SUCCEEDED(_composition->GetRange(&range)) && range) {
+                range->SetText(ec, 0, L"", 0);
+                range->Release();
+            }
+            _composition->EndComposition(ec);
+            if (_composition) {
+                _composition->Release();
+                _composition = nullptr;
+            }
+        } else {
+            // Out of sync (e.g. the server restarted): never delete the user's text, just finish it.
+            EndCompositionKeepingText(ec);
         }
-        _composition->EndComposition(ec);
-        _composition->Release();
-        _composition = nullptr;
     }
+}
+
+// ---------------- ITfDisplayAttributeProvider
+
+STDMETHODIMP MBoardTextService::EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo** ppEnum) {
+    if (!ppEnum) return E_INVALIDARG;
+    *ppEnum = new MBoardEnumDisplayAttributeInfo();
+    return S_OK;
+}
+
+STDMETHODIMP MBoardTextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeInfo** ppInfo) {
+    if (!ppInfo) return E_INVALIDARG;
+    *ppInfo = nullptr;
+    if (!IsEqualGUID(guid, GUID_MBoardDisplayAttributeInput)) return E_INVALIDARG;
+    *ppInfo = new MBoardDisplayAttributeInfo();
+    return S_OK;
+}
+
+// ---------------- ITfThreadMgrEventSink
+
+STDMETHODIMP MBoardTextService::OnInitDocumentMgr(ITfDocumentMgr*) { return S_OK; }
+STDMETHODIMP MBoardTextService::OnUninitDocumentMgr(ITfDocumentMgr*) { return S_OK; }
+STDMETHODIMP MBoardTextService::OnPushContext(ITfContext*) { return S_OK; }
+STDMETHODIMP MBoardTextService::OnPopContext(ITfContext*) { return S_OK; }
+
+STDMETHODIMP MBoardTextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
+    // Focus moved to another text field / window: finish any composition where it is and reset the
+    // engine, so a half-typed syllable never jumps into the newly focused field.
+    if (_composition) RequestEndComposition();
+    if (!IpcClient::ServerLikelyDown()) {
+        IpcKeyRequest req;
+        req.action = "focus";
+        IpcClient::Send(req);
+    }
+    return S_OK;
 }

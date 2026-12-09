@@ -3,20 +3,38 @@ namespace MBoard.Core;
 /// <summary>
 /// Named Pipe IPC protocol between the thin C++ TSF DLL (MBoardTSF.dll)
 /// and the C# .NET 8 Engine/UI server (MBoard.Server.exe).
+///
+/// Contract: every <see cref="KeyEventResponse.MarkedText"/> is the FULL current composition after the
+/// request was handled (empty = no composition). The DLL commits <see cref="KeyEventResponse.CommitText"/>
+/// first, then shows MarkedText as the underlined composition.
 /// </summary>
 public static class IpcProtocol
 {
     public const string PipeName = @"\\.\pipe\MBoardWinEngine";
+    public const string PipeShortName = "MBoardWinEngine";
+
+    /// <summary>Virtual key the server injects (SendInput) after a mouse click on the candidate popup,
+    /// so the focused app's TSF DLL asks the server for the clicked candidate.</summary>
+    public const int VK_CANDIDATE_CLICK = 0x87; // VK_F24
+
+    public static bool IsModifierKey(int vk) => vk is
+        0x10 or 0x11 or 0x12 or          // Shift, Ctrl, Alt
+        0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5 or // L/R variants
+        0x14 or 0x90 or 0x91 or          // Caps / Num / Scroll lock
+        0x5B or 0x5C or 0x5D;            // Win keys, Apps
 }
 
 public sealed class KeyEventRequest
 {
-    public string Action { get; set; } = "keydown"; // "keydown" | "commit" | "deactivate"
+    public string Action { get; set; } = "keydown"; // "keydown" | "commit" | "deactivate" | "focus"
     public int VkCode { get; set; }
     public bool Shift { get; set; }
     public bool Ctrl { get; set; }
     public bool Alt { get; set; }
+    public bool CapsLock { get; set; }
+    /// <summary>Screen position (physical pixels) of the composition start / caret: left edge.</summary>
     public int CaretX { get; set; }
+    /// <summary>Screen position (physical pixels) of the bottom of the caret line.</summary>
     public int CaretY { get; set; }
     public int CaretHeight { get; set; } = 20;
 }
@@ -27,4 +45,5 @@ public sealed class KeyEventResponse
     public string? CommitText { get; set; }
     public string? MarkedText { get; set; }
     public string ActiveLanguage { get; set; } = "my";
+    public bool HasCandidates { get; set; }
 }

@@ -5,7 +5,20 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 - **`src/MBoard.TSF/` (C++17 Windows Text Services Framework COM DLL)**: Thin, crash-safe in-process COM DLL (`MBoardTSF.dll`) implementing `ITfTextInputProcessorEx`, `ITfKeyEventSink`, `ITfCompositionSink`, and `ITfEditSession` for true marked-text composition in Microsoft Excel, Word, Chrome, Edge, and Thunderbird.
 - **`src/MBoard.Core/` (C# .NET 8 Class Library)**: Cross-platform Pyidaungsu MM keymap (`VK_*`), Myanmar Unicode syllable composition (`BurmeseComposition`), 41k Burmese dictionary + English work/engineering suggestion engine (`SuggestionEngine`), and Named Pipe IPC protocol (`IpcProtocol`).
 - **`src/MBoard.Server/` (C# .NET 8 Windows WPF/Tray Host)**: Named Pipe server (`\\.\pipe\MBoardWinEngine`), System Tray (`MM`/`EN`, `Shift+Space` toggle), and host for candidate popup & AI suggestions.
-- **`tests/MBoard.Core.Tests/`**: 24 Pyidaungsu MM typing tests + Burmese/English suggestion tests ported from `mboard-mac`.
+- **`tests/MBoard.Core.Tests/`**: Pyidaungsu MM typing tests (ported from `mboard-mac`), Burmese/English suggestion tests, AI key rotation tests and `KeyboardEngine` tests that simulate a TSF host (Shift handling, Tab/Esc/click, EN mode).
+
+## What's new in 0.5.0
+
+- **Typing engine parity with macOS**: `BurmeseComposition` is now a direct port of `mboard-mac`, so conflicting marks replace each other (ိ → ီ, ု → ူ) and MyanSan shortcuts (စ + ျ → ဈ, သ + ြ → ဩ, ဩော် → ဪ) work.
+- **Fixed: pressing Shift on its own committed the syllable** and broke stacking/kinzi (e.g. `i f F`). Modifier keys are now ignored by both the DLL and the engine.
+- **Candidate popup at the text caret** (TSF `GetTextExt`, physical pixels, multi-monitor/DPI aware, flips above the line near the screen bottom) instead of at the mouse pointer.
+- **Click a suggestion** in the popup to insert it.
+- **English mode suggestions**: completions + next-word phrases (Tab to accept), learning words you type (`%APPDATA%\MBoard\learned-english.txt`).
+- **Underlined composing text** (TSF display attribute provider).
+- **Works in Store / UWP apps** (Start search, Settings, new Notepad …): immersive TIP category + AppContainer-accessible pipe.
+- **Engine auto-start**: the DLL launches `MBoard.Server.exe` if it isn't running; the server is single-instance.
+- **Robustness**: engine state is thread-safe (AI results can no longer race typing), several pipe listeners, a bad request can't kill the server, the DLL never deletes your text if the engine restarts, focus changes finish the composition in place.
+- Tray icon shows **MM / EN**; left-click the tray icon to switch. Logs: `%APPDATA%\MBoard\server.log`.
 
 ## Credits & Attribution
 
@@ -16,13 +29,14 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 
 ## Download & Install (Windows 10/11 x64)
 
-1. Download **`MBoard-Setup-v0.4.0-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
+1. Download **`MBoard-Setup-v0.5.0-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
 2. Double-click the installer (self-contained — no separate .NET Desktop Runtime install required). Setup automatically:
    - installs `MBoard.Server.exe`, `MBoardTSF.dll`, and the `Masterpiece Yay Chan Zin` Burmese font,
    - registers `MBoardTSF.dll` with Windows Text Services Framework (`regsvr32`),
    - optionally adds MBoard to Windows startup and launches the tray host.
-3. Toggle Burmese (`MM`) ↔ English (`EN`) with **`Shift + Space`**.
-4. *(Optional AI Suggestions)* Edit `%APPDATA%\MBoard\ai-config.json` and add up to 3 Gemini API keys under `"apiKeys": ["KEY_1", "KEY_2", "KEY_3"]` (sent via `x-goog-api-key` header with automatic rotation on HTTP `429` / quota limits).
+3. Toggle Burmese (`MM`) ↔ English (`EN`) with **`Shift + Space`** (or left-click the tray icon).
+4. Suggestions: **Tab** accepts the first one, **↑ / ↓ + Enter** picks another, **Esc** closes the popup, or click a row.
+5. *(Optional AI Suggestions)* Edit `%APPDATA%\MBoard\ai-config.json` and add up to 3 Gemini API keys under `"apiKeys": ["KEY_1", "KEY_2", "KEY_3"]` (sent via `x-goog-api-key` header with automatic rotation on HTTP `429` / quota limits).
 
 ## Build & Test on Windows 10/11
 

@@ -67,6 +67,28 @@ public sealed class SuggestionEngine
             if (trimmed.Length > 0)
                 _burmeseDict.Add(trimmed);
         }
+        // Prefix lookup uses a binary search, so the list must be in ordinal order.
+        _burmeseDict.Sort(StringComparer.Ordinal);
+    }
+
+    private readonly Dictionary<string, int> _learnedEnglish = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Remember an English word the user typed (3+ letters) so it is suggested later.</summary>
+    public void LearnEnglishWord(string word)
+    {
+        if (string.IsNullOrWhiteSpace(word)) return;
+        var w = word.Trim();
+        if (w.Length < 3 || !w.All(c => char.IsLetter(c) || c == '\'')) return;
+        var key = w.ToLowerInvariant();
+        _learnedEnglish[key] = _learnedEnglish.TryGetValue(key, out var c) ? Math.Min(99, c + 1) : 1;
+    }
+
+    public IReadOnlyDictionary<string, int> LearnedEnglish => _learnedEnglish;
+
+    public void LoadLearnedEnglish(IEnumerable<KeyValuePair<string, int>> entries)
+    {
+        foreach (var kv in entries)
+            if (!string.IsNullOrWhiteSpace(kv.Key)) _learnedEnglish[kv.Key.ToLowerInvariant()] = kv.Value;
     }
 
     public void RecordBigram(string? previous, string current)
@@ -141,8 +163,14 @@ public sealed class SuggestionEngine
                 TryAdd(kv.Key, learned: true);
         }
 
+        foreach (var kv in _learnedEnglish.Where(x => x.Value >= 2).OrderByDescending(x => x.Value).ThenBy(x => x.Key.Length))
+            TryAdd(kv.Key, learned: true);
+
         foreach (var w in WorkEnglishVocab.OrderBy(w => w.Length))
             TryAdd(w);
+
+        foreach (var kv in _learnedEnglish.Where(x => x.Value < 2).OrderBy(x => x.Key.Length))
+            TryAdd(kv.Key, learned: true);
 
         return results;
     }

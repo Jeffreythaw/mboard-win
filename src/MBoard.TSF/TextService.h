@@ -2,15 +2,21 @@
 #include <windows.h>
 #include <msctf.h>
 #include <string>
+#include "IpcClient.h"
+
+extern HINSTANCE g_hInst;
+extern LONG g_dllRefCount;
 
 class MBoardTextService
     : public ITfTextInputProcessorEx
     , public ITfKeyEventSink
     , public ITfCompositionSink
+    , public ITfDisplayAttributeProvider
+    , public ITfThreadMgrEventSink
 {
 public:
     MBoardTextService();
-    ~MBoardTextService();
+    virtual ~MBoardTextService();
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -33,11 +39,39 @@ public:
     // ITfCompositionSink
     STDMETHODIMP OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition) override;
 
-    void ApplyEdit(TfEditCookie ec, ITfContext* pic, const std::wstring& commitText, const std::wstring& markedText);
+    // ITfDisplayAttributeProvider
+    STDMETHODIMP EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo** ppEnum) override;
+    STDMETHODIMP GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeInfo** ppInfo) override;
+
+    // ITfThreadMgrEventSink
+    STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr* pdim) override;
+    STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr* pdim) override;
+    STDMETHODIMP OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) override;
+    STDMETHODIMP OnPushContext(ITfContext* pic) override;
+    STDMETHODIMP OnPopContext(ITfContext* pic) override;
+
+    // Called from edit sessions
+    void ApplyEdit(TfEditCookie ec, ITfContext* pic, const std::wstring& commitText,
+                   const std::wstring& markedText, bool handled);
+    void FillCaretRect(TfEditCookie ec, ITfContext* pic, IpcKeyRequest& req);
+    void EndCompositionKeepingText(TfEditCookie ec);
+    bool HasComposition() const { return _composition != nullptr; }
+    void ClearMarkedAttribute(TfEditCookie ec, ITfContext* pic, ITfRange* range);
 
 private:
+    bool WantsKey(WPARAM vk) const;
+    IpcKeyRequest BuildRequest(WPARAM vk) const;
+    void SetMarkedAttribute(TfEditCookie ec, ITfContext* pic, ITfRange* range, bool on);
+    void RequestEndComposition();
+
     LONG _refCount = 1;
     ITfThreadMgr* _threadMgr = nullptr;
     TfClientId _clientId = TF_CLIENTID_NULL;
     ITfComposition* _composition = nullptr;
+    TfGuidAtom _markedAttrAtom = TF_INVALID_GUIDATOM;
+    DWORD _threadMgrSinkCookie = TF_INVALID_COOKIE;
+    bool _keySinkAdvised = false;
 };
+
+// Fills req.caretX/Y/Height from the focused window's system caret (fallback when TSF has no text extent).
+void FillCaretFromGuiThread(IpcKeyRequest& req);

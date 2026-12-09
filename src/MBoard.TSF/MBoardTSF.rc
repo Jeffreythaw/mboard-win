@@ -1,0 +1,30 @@
+#include <windows.h>
+
+#define IDI_MBOARD 101
+
+// Shown next to "MBoard (Pyidaungsu MM + English)" in the Windows input switcher (same artwork as mboard-mac).
+IDI_MBOARD ICON "MBoard.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,5,0,0
+ PRODUCTVERSION 0,5,0,0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Jeffreythaw"
+      VALUE "FileDescription", "MBoard Text Service (Pyidaungsu MM + English)"
+      VALUE "FileVersion", "0.5.0"
+      VALUE "ProductName", "MBoard for Windows"
+      VALUE "ProductVersion", "0.5.0"
+      VALUE "LegalCopyright", "MIT License"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

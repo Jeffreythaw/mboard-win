@@ -156,6 +156,40 @@ public sealed class AISuggester
         }
     }
 
+    private AIConfig? _cached;
+    private DateTime _cachedStamp;
+
+    /// <summary>Config re-read only when ai-config.json changes on disk (cheap enough to call per keystroke).</summary>
+    public AIConfig CurrentConfig
+    {
+        get
+        {
+            try
+            {
+                var stamp = File.Exists(ConfigPath) ? File.GetLastWriteTimeUtc(ConfigPath) : DateTime.MinValue;
+                if (_cached is null || stamp != _cachedStamp)
+                {
+                    _cached = LoadConfig();
+                    _cachedStamp = File.Exists(ConfigPath) ? File.GetLastWriteTimeUtc(ConfigPath) : DateTime.MinValue;
+                }
+                return _cached;
+            }
+            catch
+            {
+                return _cached ?? new AIConfig();
+            }
+        }
+    }
+
+    public bool IsEnabled
+    {
+        get
+        {
+            var cfg = CurrentConfig;
+            return cfg.Enabled && cfg.HasApiKey;
+        }
+    }
+
     public void SaveConfig(AIConfig cfg)
     {
         var json = JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true });
@@ -175,7 +209,7 @@ public sealed class AISuggester
 
     public async Task<List<SuggestionItem>> FetchCompletionsAsync(string prefix, string? previousWord, bool isBurmese, CancellationToken ct)
     {
-        var cfg = LoadConfig();
+        var cfg = CurrentConfig;
         var keys = cfg.ResolveApiKeys();
         if (!cfg.Enabled || keys.Count == 0 || !IsSafePrefix(prefix))
             return new List<SuggestionItem>();
