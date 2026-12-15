@@ -10,6 +10,7 @@ using MBoard.Core;
 using Brushes = System.Windows.Media.Brushes;
 using Color = System.Windows.Media.Color;
 using FontFamily = System.Windows.Media.FontFamily;
+using Orientation = System.Windows.Controls.Orientation;
 using VerticalAlignment = System.Windows.VerticalAlignment;
 
 namespace MBoard.Server;
