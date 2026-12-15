@@ -30,7 +30,7 @@ To clear learned words, choose **Clear Learned Words…** in the tray menu.
 
 About 30 seconds after launch and then about once a day (when enabled), MBoard asks GitHub for this repository's latest release (`api.github.com`). GitHub receives normal request information. No typed text is sent.
 
-You can turn this off with **Check for Updates** in the tray menu. Signed-updater SHA verification is tracked separately and is not part of this privacy pack.
+You can turn this off with **Check for Updates** in the tray menu. When you choose **Download & Install**, MBoard downloads the installer and its `.sha256` checksum from this repository's GitHub Releases over HTTPS, verifies the digest (and Authenticode publisher when a signing cert pin is configured), and only then launches the installer. A checksum mismatch aborts without changing your install.
 
 ## Optional cloud AI (only after you add an API key)
 

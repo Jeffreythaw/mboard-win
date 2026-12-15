@@ -121,6 +121,64 @@ public static class Program
         dataItem.Click += (_, _) => OpenFile(engine.DataDirectory);
 
         string? updateUrl = null;
+        UpdateChecker.Result? pendingUpdate = null;
+        bool updateInstallBusy = false;
+
+        async Task OfferVerifiedInstall(UpdateChecker.Result release)
+        {
+            if (updateInstallBusy) return;
+            if (!release.CanAutoInstall)
+            {
+                OpenFile(release.Url);
+                return;
+            }
+
+            var notes = string.IsNullOrWhiteSpace(release.Notes) ? ""
+                : "\n\nWhat's new:\n" + release.Notes.Trim()[..Math.Min(release.Notes.Trim().Length, 500)];
+            var body =
+                $"Current version: v{UpdateChecker.CurrentVersionText}\nNew version: v{release.LatestVersion}" +
+                "\n\nThe installer will be downloaded over HTTPS and installed only after its SHA-256 checksum matches." +
+                (string.IsNullOrWhiteSpace(UpdateChecker.ExpectedPublisherThumbprint)
+                    ? " Authenticode publisher pinning is not configured yet (SHA-only)."
+                    : " Authenticode publisher will also be checked.") +
+                notes;
+
+            var answer = System.Windows.Forms.MessageBox.Show(
+                body + "\n\nYes = Download & Install (SHA verified)\nNo = Open on GitHub\nCancel = Later",
+                $"MBoard {release.LatestVersion} is Available",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Information);
+            if (answer == DialogResult.No)
+            {
+                OpenFile(release.Url);
+                return;
+            }
+            if (answer != DialogResult.Yes) return;
+
+            updateInstallBusy = true;
+            tray.ShowBalloonTip(4000, "MBoard", "Downloading and verifying update…", ToolTipIcon.Info);
+            UpdateChecker.InstallResult install;
+            try { install = await UpdateChecker.DownloadVerifyAndLaunchAsync(release); }
+            finally { updateInstallBusy = false; }
+
+            _ = app.Dispatcher.BeginInvoke(() =>
+            {
+                if (install.Ok)
+                {
+                    tray.ShowBalloonTip(6000, "MBoard update verified",
+                        install.Message + " Finish the installer wizard when it appears.", ToolTipIcon.Info);
+                }
+                else
+                {
+                    System.Windows.Forms.MessageBox.Show(
+                        install.Message + "\n\nYour current MBoard installation was not modified.",
+                        "Update Installation Failed",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }
+            });
+        }
+
         async Task CheckForUpdates(bool manual)
         {
             var result = await UpdateChecker.CheckAsync();
@@ -129,12 +187,22 @@ public static class Program
                 if (result.UpdateAvailable && result.LatestVersion is string v)
                 {
                     if (!manual && engine.Settings.SkippedUpdateVersion == v) return;
+                    pendingUpdate = result;
                     updateUrl = result.Url;
-                    tray.ShowBalloonTip(8000, "MBoard update available",
-                        $"MBoard {v} is available (you have {UpdateChecker.CurrentVersionText}). Click to download.", ToolTipIcon.Info);
+                    if (manual)
+                    {
+                        _ = OfferVerifiedInstall(result);
+                    }
+                    else
+                    {
+                        tray.ShowBalloonTip(8000, "MBoard update available",
+                            $"MBoard {v} is available (you have {UpdateChecker.CurrentVersionText}). Click to download & verify.",
+                            ToolTipIcon.Info);
+                    }
                 }
                 else if (manual)
                 {
+                    pendingUpdate = null;
                     updateUrl = result.Error is null ? null : UpdateChecker.ReleasesPage;
                     tray.ShowBalloonTip(5000, "MBoard",
                         result.Error is null ? $"You're up to date (MBoard {UpdateChecker.CurrentVersionText})."
@@ -143,7 +211,13 @@ public static class Program
                 }
             });
         }
-        tray.BalloonTipClicked += (_, _) => { if (updateUrl is string url) OpenFile(url); };
+        tray.BalloonTipClicked += (_, _) =>
+        {
+            if (pendingUpdate is { UpdateAvailable: true } release)
+                _ = OfferVerifiedInstall(release);
+            else if (updateUrl is string url)
+                OpenFile(url);
+        };
 
         var updateItem = new ToolStripMenuItem("Check for Updates…");
         updateItem.Click += (_, _) => _ = CheckForUpdates(manual: true);

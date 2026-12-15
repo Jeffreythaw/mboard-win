@@ -8,7 +8,7 @@ Please report security problems privately. On GitHub, open this repository's **S
 - Text sent off the PC when the feature in use should stay local, or cloud features with no API key configured.
 - Text read or sent while typing in a password / secure field, or in an app on the rewrite deny list (password managers).
 - MBoard replacing or inserting text outside the selection or line it previewed.
-- Update integrity (when SHA / signature verification ships): a download or update that installs without matching its pinned checksum, or a way to make MBoard run a different helper binary.
+- Update integrity: a download or update that installs without matching its published SHA-256 checksum, bypasses Authenticode publisher checks when a cert pin is configured (`MBOARD_UPDATE_PUBLISHER_THUMBPRINT`), or a way to make MBoard run a different helper binary.
 - API keys exposed outside Windows Credential Manager (for example left in plaintext `ai-config.json`).
 
 ## What to include

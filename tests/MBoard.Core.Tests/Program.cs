@@ -1046,10 +1046,162 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     }
 }
 
+// --- Signed updater integrity (fake release fixtures) ---
+{
+    int updFails = 0;
+    void CheckUpd(string name, bool ok, string? detail = null)
+    {
+        if (ok) Console.WriteLine("  OK  " + name);
+        else
+        {
+            updFails++;
+            fails++;
+            Console.Error.WriteLine("FAIL  " + name + (detail is null ? "" : " — " + detail));
+        }
+    }
+
+    CheckUpd("parse sha hex from checksum file",
+        UpdateIntegrity.ParseExpectedSha256("aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  MBoard-Setup.exe")
+        == "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899");
+    CheckUpd("reject short sha", UpdateIntegrity.ParseExpectedSha256("abcd") is null);
+    CheckUpd("reject non-hex sha", UpdateIntegrity.ParseExpectedSha256(new string('g', 64)) is null);
+
+    CheckUpd("allow github release download URL",
+        UpdateIntegrity.IsAllowedReleaseDownloadUrl(
+            "https://github.com/Jeffreythaw/mboard-win/releases/download/v0.6.1/MBoard-Setup-v0.6.1-x64.exe"));
+    CheckUpd("block http download URL",
+        !UpdateIntegrity.IsAllowedReleaseDownloadUrl(
+            "http://github.com/Jeffreythaw/mboard-win/releases/download/v0.6.1/MBoard-Setup.exe"));
+    CheckUpd("block other repo download URL",
+        !UpdateIntegrity.IsAllowedReleaseDownloadUrl(
+            "https://github.com/evil/mboard-win/releases/download/v0.6.1/MBoard-Setup.exe"));
+
+    var releaseJson = """
+        {
+          "tag_name": "v0.6.1",
+          "html_url": "https://github.com/Jeffreythaw/mboard-win/releases/tag/v0.6.1",
+          "body": "Integrity test release",
+          "assets": [
+            {
+              "name": "MBoard-v0.6.1-win-x64.zip",
+              "browser_download_url": "https://github.com/Jeffreythaw/mboard-win/releases/download/v0.6.1/MBoard-v0.6.1-win-x64.zip"
+            },
+            {
+              "name": "MBoard-v0.6.1-win-x64.zip.sha256",
+              "browser_download_url": "https://github.com/Jeffreythaw/mboard-win/releases/download/v0.6.1/MBoard-v0.6.1-win-x64.zip.sha256"
+            },
+            {
+              "name": "MBoard-Setup-v0.6.1-x64.exe",
+              "browser_download_url": "https://github.com/Jeffreythaw/mboard-win/releases/download/v0.6.1/MBoard-Setup-v0.6.1-x64.exe"
+            },
+            {
+              "name": "MBoard-Setup-v0.6.1-x64.exe.sha256",
+              "browser_download_url": "https://github.com/Jeffreythaw/mboard-win/releases/download/v0.6.1/MBoard-Setup-v0.6.1-x64.exe.sha256"
+            }
+          ]
+        }
+        """;
+    var assets = UpdateIntegrity.ParseGitHubLatestReleaseJson(releaseJson);
+    CheckUpd("parse installer asset", assets?.InstallerUrl?.EndsWith("MBoard-Setup-v0.6.1-x64.exe") == true, assets?.InstallerUrl);
+    CheckUpd("prefer setup.exe.sha256", assets?.Sha256Url?.EndsWith("MBoard-Setup-v0.6.1-x64.exe.sha256") == true, assets?.Sha256Url);
+    CheckUpd("can auto-install when both present", assets?.CanAutoInstall == true);
+
+    var noShaJson = """
+        {
+          "tag_name": "v0.6.2",
+          "html_url": "https://github.com/Jeffreythaw/mboard-win/releases/tag/v0.6.2",
+          "assets": [
+            {
+              "name": "MBoard-Setup-v0.6.2-x64.exe",
+              "browser_download_url": "https://github.com/Jeffreythaw/mboard-win/releases/download/v0.6.2/MBoard-Setup-v0.6.2-x64.exe"
+            }
+          ]
+        }
+        """;
+    var noSha = UpdateIntegrity.ParseGitHubLatestReleaseJson(noShaJson);
+    CheckUpd("no auto-install without sha asset", noSha?.CanAutoInstall == false);
+
+    var fixtureDir = Path.Combine(Path.GetTempPath(), "mboard-upd-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(fixtureDir);
+    try
+    {
+        var goodPkg = Path.Combine(fixtureDir, "MBoard-Setup-fake.exe");
+        var payload = System.Text.Encoding.UTF8.GetBytes("fake-mboard-installer-payload-v1");
+        File.WriteAllBytes(goodPkg, payload);
+        var goodSha = UpdateIntegrity.Sha256HexOfBytes(payload);
+        File.WriteAllText(Path.Combine(fixtureDir, "good.sha256"), goodSha + "  MBoard-Setup-fake.exe\n");
+
+        var good = UpdateIntegrity.VerifyPackage(goodPkg, File.ReadAllText(Path.Combine(fixtureDir, "good.sha256")));
+        CheckUpd("good SHA verifies (SHA-only, no cert)", good.Ok && good.Status == UpdateIntegrity.VerifyStatus.Ok, good.Message);
+
+        var badShaText = new string('0', 64) + "  MBoard-Setup-fake.exe\n";
+        var bad = UpdateIntegrity.VerifyPackage(goodPkg, badShaText);
+        CheckUpd("bad SHA fails closed", !bad.Ok && bad.Status == UpdateIntegrity.VerifyStatus.ShaMismatch, bad.Message);
+
+        var missing = UpdateIntegrity.VerifyPackage(Path.Combine(fixtureDir, "missing.exe"), goodSha);
+        CheckUpd("missing package fails closed", !missing.Ok && missing.Status == UpdateIntegrity.VerifyStatus.MissingPackage);
+
+        var invalidExpected = UpdateIntegrity.VerifyPackage(goodPkg, "not-a-checksum");
+        CheckUpd("invalid checksum text fails closed",
+            !invalidExpected.Ok && invalidExpected.Status == UpdateIntegrity.VerifyStatus.InvalidExpectedSha);
+
+        // Authenticode: when publisher pin is set, unsigned packages refuse
+        var requireSig = UpdateIntegrity.VerifyPackage(
+            goodPkg, goodSha,
+            new UpdateIntegrity.AuthenticodePolicy("AABBCCDDEEFF00112233445566778899AABBCCDD"),
+            new UpdateIntegrity.NullAuthenticodeVerifier());
+        CheckUpd("unsigned fails when cert pin configured",
+            !requireSig.Ok && requireSig.Status == UpdateIntegrity.VerifyStatus.SignatureRequired, requireSig.Message);
+
+        var fakeOk = new FakeAuthenticode("AABBCCDDEEFF00112233445566778899AABBCCDD", valid: true);
+        var pinnedOk = UpdateIntegrity.VerifyPackage(
+            goodPkg, goodSha,
+            new UpdateIntegrity.AuthenticodePolicy("AABBCCDDEEFF00112233445566778899AABBCCDD"),
+            fakeOk);
+        CheckUpd("matching Authenticode publisher passes", pinnedOk.Ok, pinnedOk.Message);
+
+        var fakeWrong = new FakeAuthenticode("0000000000000000000000000000000000000000", valid: true);
+        var pinnedBad = UpdateIntegrity.VerifyPackage(
+            goodPkg, goodSha,
+            new UpdateIntegrity.AuthenticodePolicy("AABBCCDDEEFF00112233445566778899AABBCCDD"),
+            fakeWrong);
+        CheckUpd("mismatched Authenticode publisher fails closed",
+            !pinnedBad.Ok && pinnedBad.Status == UpdateIntegrity.VerifyStatus.SignaturePublisherMismatch, pinnedBad.Message);
+
+        var tampered = UpdateIntegrity.VerifyPackage(
+            goodPkg, goodSha,
+            new UpdateIntegrity.AuthenticodePolicy(),
+            new FakeAuthenticode(null, valid: false));
+        CheckUpd("invalid signature fails even without cert pin",
+            !tampered.Ok && tampered.Status == UpdateIntegrity.VerifyStatus.SignatureInvalid, tampered.Message);
+    }
+    finally
+    {
+        try { Directory.Delete(fixtureDir, true); } catch { }
+    }
+
+    if (updFails == 0) Console.WriteLine("Signed-updater integrity fixtures PASSED!");
+}
+
 if (fails > 0)
 {
     Console.Error.WriteLine($"{fails} test(s) failed.");
     return 1;
 }
-Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement + privacy tests PASSED!");
+Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement + privacy + signed-updater tests PASSED!");
 return 0;
+
+sealed class FakeAuthenticode : UpdateIntegrity.IAuthenticodeVerifier
+{
+    private readonly UpdateIntegrity.AuthenticodeInfo? _info;
+    public FakeAuthenticode(string? thumbprint, bool valid)
+    {
+        if (!valid)
+            _info = new UpdateIntegrity.AuthenticodeInfo(false, thumbprint, "Tampered");
+        else if (thumbprint is null)
+            _info = null;
+        else
+            _info = new UpdateIntegrity.AuthenticodeInfo(true, thumbprint, "MBoard Test");
+    }
+    public UpdateIntegrity.AuthenticodeInfo? Inspect(string filePath) => _info;
+}
