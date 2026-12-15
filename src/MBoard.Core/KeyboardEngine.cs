@@ -131,6 +131,28 @@ public sealed class KeyboardEngine
         set { lock (_gate) { _settings.MixedTyping = value; SaveSettingsLocked(); if (!value) _oneWordEnglish = false; } }
     }
 
+    /// <summary>Suggestion bar layout: Horizontal (default) or Vertical. Rewrite/grammar rows stay vertical.</summary>
+    public string PopupLayout
+    {
+        get { lock (_gate) return string.IsNullOrWhiteSpace(_settings.PopupLayout) ? "Horizontal" : _settings.PopupLayout; }
+        set
+        {
+            lock (_gate)
+            {
+                _settings.PopupLayout = string.Equals(value, "Vertical", StringComparison.OrdinalIgnoreCase)
+                    ? "Vertical" : "Horizontal";
+                SaveSettingsLocked();
+            }
+        }
+    }
+
+    /// <summary>Mac <c>popupSmart</c>: keep a stable X and prefer flipping above when already above.</summary>
+    public bool PopupSmart
+    {
+        get { lock (_gate) return _settings.PopupSmart; }
+        set { lock (_gate) { _settings.PopupSmart = value; SaveSettingsLocked(); } }
+    }
+
     /// <summary>True while one-word English is active (Myanmar mode stays selected).</summary>
     public bool IsTemporaryEnglish { get { lock (_gate) return _oneWordEnglish; } }
 
@@ -315,11 +337,17 @@ public sealed class KeyboardEngine
         KeyEventResponse resp;
         lock (_gate)
         {
+            // Ignore empty / denormal / absurd heights (Excel (0,0) + ~0 height; off-host ghosts).
+            // Keep last-good so a single bad report does not yank the bar to the mouse.
             if (req.CaretX != 0 || req.CaretY != 0)
             {
-                _lastCaretX = req.CaretX;
-                _lastCaretY = req.CaretY;
-                _lastCaretHeight = req.CaretHeight > 0 ? req.CaretHeight : 20;
+                int h = req.CaretHeight > 0 ? req.CaretHeight : 20;
+                if (h >= 4 && h <= 120)
+                {
+                    _lastCaretX = req.CaretX;
+                    _lastCaretY = req.CaretY;
+                    _lastCaretHeight = h;
+                }
             }
             if (!string.IsNullOrEmpty(req.App)) _app = req.App.ToLowerInvariant();
             resp = HandleLocked(req, ref languageChanged);

@@ -692,10 +692,153 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     try { Directory.Delete(tmp, true); } catch { }
 }
 
+// ---------------- PopupPlacement (Windows Y-down physical pixels; port of Mac PopupPlacementTests)
+{
+    void CheckPlace(string name, bool ok, string detail = "")
+    {
+        Console.WriteLine($"{(ok ? "PASS" : "FAIL")} {name}{(detail.Length > 0 ? " -> " + detail : "")}");
+        if (!ok) fails++;
+    }
+
+    var screen = new PopupPlacement.Rect(0, 80, 1512, 870); // working area
+    var size = new PopupPlacement.Size(330, 44);
+    PopupPlacement.Rect Frame(PopupPlacement.Rect caret, bool above = false)
+    {
+        var o = PopupPlacement.ClampedOrigin(size, caret, screen, above);
+        return new PopupPlacement.Rect(o.X, o.Y, size.Width, size.Height);
+    }
+
+    var mid = new PopupPlacement.Rect(600, 500, 2, 20);
+    var f1 = Frame(mid);
+    CheckPlace("below caret mid-screen", f1.Top == mid.Bottom + PopupPlacement.Gap, f1.ToString());
+    CheckPlace("mid-screen no overlap", !PopupPlacement.OverlapsLine(f1, mid));
+
+    // Chat box near the bottom of the screen: no room below → flips above.
+    var low = new PopupPlacement.Rect(900, 900, 2, 20);
+    var f2 = Frame(low);
+    CheckPlace("flip above near bottom", f2.Bottom == low.Top - PopupPlacement.Gap, f2.ToString());
+    CheckPlace("bottom no overlap", !PopupPlacement.OverlapsLine(f2, low));
+
+    var top = new PopupPlacement.Rect(40, 100, 2, 20);
+    var f3 = Frame(top, above: true);
+    CheckPlace("prefer-above falls back below at top", f3.Top >= top.Bottom, f3.ToString());
+
+    var right = new PopupPlacement.Rect(1500, 500, 2, 20);
+    var f4 = Frame(right);
+    CheckPlace("clamped horizontally", f4.Right <= screen.Right && f4.Top >= mid.Bottom, f4.ToString());
+
+    var off = new PopupPlacement.Rect(100, -393090, 2, 20);
+    var f5 = Frame(off);
+    CheckPlace("off-screen caret stays on screen",
+        f5.Left >= screen.Left && f5.Top >= screen.Top && f5.Right <= screen.Right && f5.Bottom <= screen.Bottom,
+        f5.ToString());
+
+    // Stale Chromium caret one line above the composition (after a wrap).
+    var stale = new PopupPlacement.Rect(950, 116, 2, 22);      // older line
+    var composing = new PopupPlacement.Rect(40, 140, 30, 22); // current line below
+    var anchored = PopupPlacement.Anchor(stale, composing);
+    CheckPlace("anchor spans both lines", anchored.Top == 116 && anchored.Bottom == 162, anchored.ToString());
+    var f6 = Frame(anchored);
+    var composingWide = new PopupPlacement.Rect(composing.Left - 2000, composing.Top, composing.Width + 4000, composing.Height);
+    CheckPlace("stale caret: bar clears composing line", !PopupPlacement.OverlapsLine(f6, composingWide), f6.ToString());
+    CheckPlace("far-away caret replaced by composition",
+        PopupPlacement.Anchor(new PopupPlacement.Rect(0, 900, 2, 20), composing) == composing);
+    CheckPlace("no composition keeps caret", PopupPlacement.Anchor(mid, null) == mid);
+
+    foreach (var (pt, lineHeight) in new (int, int)[] { (30, 36), (48, 58) })
+    {
+        var line = new PopupPlacement.Rect(100, 600, 400, lineHeight);
+        // Short caret near the top of a tall line.
+        var smallCaret = new PopupPlacement.Rect(380, 600, 2, 16);
+        var grown = PopupPlacement.ExpandToLine(smallCaret, line);
+        CheckPlace($"{pt} pt caret grows to line", grown.Top == line.Top && grown.Bottom == line.Bottom, grown.ToString());
+        var f = Frame(grown);
+        CheckPlace($"{pt} pt bar clears the whole line", f.Top >= line.Bottom + PopupPlacement.Gap, f.ToString());
+        CheckPlace($"{pt} pt bar does not cover the line", !PopupPlacement.OverlapsLine(f, line));
+        var a = Frame(grown, above: true);
+        CheckPlace($"{pt} pt bar above clears the line", a.Bottom <= line.Top - PopupPlacement.Gap, a.ToString());
+    }
+
+    var caret12 = new PopupPlacement.Rect(300, 500, 2, 15);
+    CheckPlace("12 pt unchanged by its own line",
+        PopupPlacement.ExpandToLine(caret12, new PopupPlacement.Rect(0, 500, 300, 15)) == caret12);
+    CheckPlace("other line never used",
+        PopupPlacement.ExpandToLine(caret12, new PopupPlacement.Rect(0, 540, 300, 36)) == caret12);
+    CheckPlace("stale far rect ignored",
+        PopupPlacement.ExpandToLine(caret12, new PopupPlacement.Rect(0, -393090, 10, 36)) == caret12);
+    CheckPlace("huge rect ignored",
+        PopupPlacement.ExpandToLine(caret12, new PopupPlacement.Rect(0, 0, 10, 2000)) == caret12);
+    CheckPlace("nil line keeps caret", PopupPlacement.ExpandToLine(caret12, null) == caret12);
+
+    // Wrong caret sits exactly one line above the real line (Bottom == line.Top).
+    foreach (var (caret, line, name) in new (PopupPlacement.Rect, PopupPlacement.Rect, string)[]
+    {
+        (new(301, 921, 7, 14), new(301, 935, 1, 14), "TextEdit 12 pt"),
+        (new(306, 877, 0, 36), new(306, 913, 1, 36), "TextEdit 30 pt"),
+        (new(503, 650, 0, 35), new(433, 685, 1, 35), "NSTextView 30 pt"),
+        (new(300, 784, 0, 58), new(300, 842, 1, 58), "48 pt"),
+    })
+    {
+        var fixedR = PopupPlacement.CorrectTopOrigin(caret, line);
+        CheckPlace($"{name}: corrected onto the real line",
+            fixedR.Top == line.Top && fixedR.Bottom == line.Bottom && fixedR.Left == caret.Left, fixedR.ToString());
+        var f = Frame(fixedR);
+        bool clears = !PopupPlacement.OverlapsLine(f, line)
+            && (f.Top >= line.Bottom + PopupPlacement.Gap || f.Bottom <= line.Top - PopupPlacement.Gap);
+        CheckPlace($"{name}: bar clears the drawn text", clears, f.ToString());
+        var unfixed = Frame(caret);
+        // Uncorrected caret is one line too high; default "below" placement then sits on the real line.
+        CheckPlace($"{name}: old placement did overlap or touch",
+            PopupPlacement.OverlapsLine(unfixed, line)
+            || unfixed.Top < line.Bottom + PopupPlacement.Gap, unfixed.ToString());
+    }
+
+    var webRect = new PopupPlacement.Rect(406, 449, 1, 35);
+    CheckPlace("correct host unchanged", PopupPlacement.CorrectTopOrigin(webRect, webRect) == webRect);
+    CheckPlace("no line rect unchanged", PopupPlacement.CorrectTopOrigin(webRect, null) == webRect);
+    CheckPlace("far line rect ignored",
+        PopupPlacement.CorrectTopOrigin(webRect, new PopupPlacement.Rect(0, 100, 1, 35)) == webRect);
+    CheckPlace("different height ignored",
+        PopupPlacement.CorrectTopOrigin(new PopupPlacement.Rect(0, 484, 0, 14), webRect)
+            == new PopupPlacement.Rect(0, 484, 0, 14));
+
+    // CaretResolver: implausible → last-good → mouse
+    var screens = new List<PopupPlacement.Rect> { new(0, 0, 1920, 1080) };
+    var good = new PopupPlacement.Rect(400, 300, 2, 20);
+    var badZero = new PopupPlacement.Rect(0, 0, 0, 0);
+    var badTall = new PopupPlacement.Rect(400, 300, 2, 400);
+    var mouse = new PopupPlacement.Point(10, 20);
+    CheckPlace("usable good caret", CaretResolver.IsUsable(good, screens));
+    CheckPlace("reject zero rect", !CaretResolver.IsPlausible(badZero));
+    CheckPlace("reject absurd height", !CaretResolver.IsPlausible(badTall));
+    CheckPlace("fallback to last-good",
+        CaretResolver.Resolve(badZero, good, mouse, screens) == good);
+    CheckPlace("fallback to mouse when no last-good",
+        CaretResolver.Resolve(badTall, null, mouse, screens) == new PopupPlacement.Rect(10, 20, 0, 20));
+
+    // Settings: popupLayout persists
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "mboard-popup-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        var eng = new KeyboardEngine(
+            Path.Combine(AppContext.BaseDirectory, "resources", "BurmeseWords.txt"),
+            tmp);
+        CheckPlace("popupLayout default Horizontal", eng.PopupLayout == "Horizontal" && eng.PopupSmart);
+        eng.PopupLayout = "Vertical";
+        CheckPlace("popupLayout Vertical persists", eng.PopupLayout == "Vertical"
+            && File.Exists(Path.Combine(tmp, "settings.json"))
+            && File.ReadAllText(Path.Combine(tmp, "settings.json")).Contains("Vertical"));
+        eng.PopupLayout = "Horizontal";
+        eng.PopupSmart = false;
+        CheckPlace("popupSmart off persists", !eng.PopupSmart);
+        try { Directory.Delete(tmp, true); } catch { }
+    }
+}
+
 if (fails > 0)
 {
     Console.Error.WriteLine($"{fails} test(s) failed.");
     return 1;
 }
-Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine tests PASSED!");
+Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement tests PASSED!");
 return 0;
