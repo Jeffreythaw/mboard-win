@@ -354,8 +354,10 @@ STDMETHODIMP MBoardTextService::Deactivate() {
 bool MBoardTextService::WantsKey(WPARAM vk) const {
     if (IsModifierKey(vk)) return false;              // never let Shift alone touch the composition
     if (vk == MBOARD_VK_CANDIDATE_CLICK) return true;   // popup mouse click poke from the server
-    if (KeyDown(VK_CONTROL) && KeyDown(VK_MENU) && (vk == 'R' || vk == 'Z') && !IpcClient::ServerLikelyDown())
-        return true;                                    // Ctrl+Alt+R AI Rewrite, Ctrl+Alt+Z undo
+    if (KeyDown(VK_CONTROL) && KeyDown(VK_MENU) && (vk == 'R' || vk == 'L' || vk == 'Z') && !IpcClient::ServerLikelyDown())
+        return true;                                    // Ctrl+Alt+R AI Rewrite, Ctrl+Alt+L Local Translate, Ctrl+Alt+Z undo
+    if (!KeyDown(VK_CONTROL) && KeyDown(VK_MENU) && KeyDown(VK_SHIFT) && vk == VK_SPACE && !IpcClient::ServerLikelyDown())
+        return true;                                    // Alt+Shift+Space temporary English word
     if (KeyDown(VK_CONTROL) || KeyDown(VK_MENU))
         return _composition != nullptr;                 // commit before Ctrl+C / Alt+Tab …, otherwise hands off
     if (IpcClient::ServerLikelyDown())
