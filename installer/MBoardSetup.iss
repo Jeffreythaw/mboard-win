@@ -22,6 +22,11 @@ AppVerName=MBoard for Windows {#AppVersion}
 AppPublisher=Jeffreythaw
 AppPublisherURL=https://github.com/Jeffreythaw/mboard-win
 AppSupportURL=https://github.com/Jeffreythaw/mboard-win/issues
+; Inno defaults VersionInfoVersion to 0.0.0.0 — set explicitly so Explorer
+; Properties / hover show the marketing version (v0.7.0 release shipped 0.0.0.0).
+VersionInfoVersion={#AppVersion}
+VersionInfoProductVersion={#AppVersion}
+VersionInfoProductName=MBoard for Windows
 DefaultDirName={autopf}\MBoard
 DefaultGroupName=MBoard
 AllowNoIcons=yes

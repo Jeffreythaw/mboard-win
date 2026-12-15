@@ -103,6 +103,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exeName = "MBoard-Setup-v$version-x64.exe"
           $exePath = "build/$exeName"
+          $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $exePath))
+          $fileVer = $vi.FileVersion
+          Write-Host "Installer FileVersion=$fileVer ProductVersion=$($vi.ProductVersion)"
+          if ([string]::IsNullOrWhiteSpace($fileVer) -or $fileVer.StartsWith("0.0.0")) {
+            throw "Installer PE FileVersion is '$fileVer' (expected marketing $version). Set VersionInfoVersion in MBoardSetup.iss."
+          }
+          $expectedPrefix = ($version -split '\.')[0..2] -join '.'
+          if (-not ($fileVer.StartsWith($expectedPrefix))) {
+            throw "Installer FileVersion '$fileVer' does not start with '$expectedPrefix'."
+          }
           $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLower()
           "$hash  $exeName" | Out-File -Encoding ascii "$exePath.sha256"
           Get-ChildItem build/MBoard-*

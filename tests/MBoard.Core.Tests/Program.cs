@@ -1531,12 +1531,45 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     if (awFails == 0) Console.WriteLine("AI Writing option / LocalEditCheck fixtures PASSED!");
 }
 
+// Installer VersionInfoVersion must be set — Inno defaults FileVersion to 0.0.0.0
+// (v0.7.0 release asset MBoard-Setup-v0.7.0-x64.exe shipped with PE 0.0.0.0).
+{
+    var issPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "installer", "MBoardSetup.iss"));
+    if (!File.Exists(issPath))
+        issPath = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "installer", "MBoardSetup.iss"));
+    void CheckIss(string name, bool ok)
+    {
+        if (!ok) { Console.WriteLine($"FAIL {name}"); fails++; }
+        else Console.WriteLine($"PASS {name}");
+    }
+    if (!File.Exists(issPath))
+    {
+        CheckIss("installer script present", false);
+    }
+    else
+    {
+        var iss = File.ReadAllText(issPath);
+        CheckIss("VersionInfoVersion set from AppVersion",
+            iss.Contains("VersionInfoVersion={#AppVersion}", StringComparison.Ordinal));
+        CheckIss("VersionInfoProductVersion set from AppVersion",
+            iss.Contains("VersionInfoProductVersion={#AppVersion}", StringComparison.Ordinal));
+        CheckIss("AppVersion default is 0.7.0",
+            iss.Contains("#define AppVersion \"0.7.0\"", StringComparison.Ordinal));
+        var coreCsproj = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(issPath)!, "..", "src", "MBoard.Core", "MBoard.Core.csproj"));
+        var serverCsproj = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(issPath)!, "..", "src", "MBoard.Server", "MBoard.Server.csproj"));
+        CheckIss("MBoard.Core Version 0.7.0",
+            File.Exists(coreCsproj) && File.ReadAllText(coreCsproj).Contains("<Version>0.7.0</Version>", StringComparison.Ordinal));
+        CheckIss("MBoard.Server Version 0.7.0",
+            File.Exists(serverCsproj) && File.ReadAllText(serverCsproj).Contains("<Version>0.7.0</Version>", StringComparison.Ordinal));
+    }
+}
+
 if (fails > 0)
 {
     Console.Error.WriteLine($"{fails} test(s) failed.");
     return 1;
 }
-Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement + privacy + signed-updater + local-translate + ai-writing tests PASSED!");
+Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement + privacy + signed-updater + local-translate + ai-writing + installer-version tests PASSED!");
 return 0;
 
 sealed class StubHttpHandler : System.Net.Http.HttpMessageHandler
