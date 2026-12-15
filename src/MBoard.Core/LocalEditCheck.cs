@@ -3,11 +3,54 @@ using System.Text.RegularExpressions;
 namespace MBoard.Core;
 
 /// <summary>
-/// Port of mboard-mac LocalEditCheck helpers used by Auto Grammar 0.7.4
-/// (<c>addedWords</c>). Full Local Writing assess/verdict lands with the AI Writing panel slice.
+/// Port of mboard-mac LocalEditCheck helpers: Auto Grammar <c>addedWords</c>, and
+/// Local Translate fact guards (<c>protectedFacts</c> / <c>weekdays</c>).
+/// Full Local Writing assess/verdict lands with the AI Writing panel slice.
 /// </summary>
 public static class LocalEditCheck
 {
+    public const string ChangedFactMessage = "A number, reference code or weekday changed. Nothing was replaced.";
+
+    private static readonly Regex FactRe = new(
+        @"[A-Z][A-Z0-9]*(?:[-/][A-Z0-9]+)+|[0-9]+(?:[.,:/-][0-9]+)*",
+        RegexOptions.Compiled);
+
+    private static readonly (string English, string Myanmar)[] WeekdayPairs =
+    {
+        ("monday", "တနင်္လာ"), ("tuesday", "အင်္ဂါ"), ("wednesday", "ဗုဒ္ဓဟူး"),
+        ("thursday", "ကြာသပတေး"), ("friday", "သောကြာ"), ("saturday", "စနေ"), ("sunday", "တနင်္ဂနွေ"),
+    };
+
+    /// <summary>Numbers (Myanmar digits folded to ASCII) and reference codes such as "AHU-3/B".</summary>
+    public static List<string> ProtectedFacts(string text)
+    {
+        var sb = new System.Text.StringBuilder(text.Length);
+        foreach (var c in text)
+        {
+            if (c is >= '\u1040' and <= '\u1049') sb.Append((char)('0' + (c - '\u1040')));
+            else sb.Append(c);
+        }
+        var ascii = sb.ToString();
+        var facts = FactRe.Matches(ascii).Select(m => m.Value).ToList();
+        facts.Sort(StringComparer.Ordinal);
+        return facts;
+    }
+
+    /// <summary>Indices of English/Myanmar weekday names present in <paramref name="text"/>.</summary>
+    public static List<int> Weekdays(string text)
+    {
+        var value = text.ToLowerInvariant().Normalize(System.Text.NormalizationForm.FormC);
+        var found = new List<int>();
+        for (int i = 0; i < WeekdayPairs.Length; i++)
+        {
+            var (english, myanmar) = WeekdayPairs[i];
+            bool en = Regex.IsMatch(value, @"\b" + Regex.Escape(english) + @"\b");
+            if (en || value.Contains(myanmar, StringComparison.Ordinal))
+                found.Add(i);
+        }
+        return found;
+    }
+
     private static readonly HashSet<string> Stopwords = new(StringComparer.Ordinal)
     {
         "a", "an", "the", "and", "or", "but", "so", "if", "then", "than", "that", "this", "these", "those",

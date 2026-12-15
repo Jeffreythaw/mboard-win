@@ -22,6 +22,11 @@ public sealed class MBoardSettings
     /// <summary>Stable X + flip-above hysteresis near the caret (Mac <c>popupSmart</c>, default on).</summary>
     [JsonPropertyName("popupSmart")] public bool PopupSmart { get; set; } = true;
     [JsonPropertyName("checkForUpdates")] public bool CheckForUpdates { get; set; } = true;
+    /// <summary>
+    /// Local Translate target: <c>auto</c> (default), <c>en</c>, or <c>my</c>
+    /// (Mac <c>localTranslationTarget</c>).
+    /// </summary>
+    [JsonPropertyName("localTranslationTarget")] public string LocalTranslationTarget { get; set; } = "auto";
     /// <summary>Non-browser apps the user allowed for AI Rewrite (browsers are asked once per session).</summary>
     [JsonPropertyName("rewriteConfirmedApps")] public List<string> RewriteConfirmedApps { get; set; } = new();
     [JsonPropertyName("skippedUpdateVersion")] public string? SkippedUpdateVersion { get; set; }

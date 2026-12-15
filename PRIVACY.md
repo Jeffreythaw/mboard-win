@@ -47,11 +47,21 @@ These features are off until you enter a key via tray → **Configure AI Key…*
 
 The provider's own terms apply to anything sent. On a free Gemini key, Google may use submitted text to improve its products, and reviewers may read it.
 
-Offline Local Translate and the local AI Writing panel are not shipped on Windows yet; when they are, they will stay on-device as on macOS.
+## Local Translate (Ctrl+Alt+L)
+
+The selected text or current line is translated by the bundled `Helpers\mboard-local-translator.exe` helper and the MyanmarTranslator-210M-Pro model. Both run on this PC. The text and preview stay in memory and are not saved. No cloud provider is used on this path.
+
+Download starts only when you choose it in tray → **Local Models**:
+
+- Model files are fetched over HTTPS from Hugging Face (`freococo/MyanmarTranslator-210M-Pro`, pinned commit).
+- Each file is checked against a pinned size and SHA-256 before use (fail closed on mismatch).
+- Models are stored in `%LOCALAPPDATA%\MBoard\LocalModels\`. Remove them from **Local Models**, or delete that folder.
+
+The local AI Writing panel (Qwen / Ollama) is not shipped on Windows yet; when it is, it will stay on-device as on macOS.
 
 ## Files
 
-All under `%APPDATA%\MBoard\`:
+Under `%APPDATA%\MBoard\`:
 
 | File | Contents |
 |---|---|
@@ -59,9 +69,15 @@ All under `%APPDATA%\MBoard\`:
 | `ai-config.json` | Cloud provider and model (no API keys after migration) |
 | Windows Credential Manager `MBoard/AI/ApiKeys` | Cloud API key(s), if configured |
 | `rewrite-config.json` | App permissions, deny list and custom mask terms |
-| `settings.json` | Tray toggles |
+| `settings.json` | Tray toggles (including Local Translate target) |
 | `text-replacements.txt`, `text-shortcuts.txt`, `engineering-dictionary.txt` | User dictionaries / shortcuts |
 | `server.log` | Diagnostics (no typed text) |
+
+Under `%LOCALAPPDATA%\MBoard\LocalModels\` (optional download):
+
+| Path | Contents |
+|---|---|
+| `myanmar-translator-210m-pro/` | SHA-verified MyanmarTranslator weights + tokenizer |
 
 To remove everything:
 

@@ -5,7 +5,8 @@ namespace MBoard.Core;
 /// SmartSuggester, RewriteController and AutoGrammarController):
 /// Burmese composition + suggestions, English observe-only suggestions with typo / contraction fixes,
 /// personal learning, arithmetic, text replacements, AI Rewrite (Ctrl+Alt+R / undo Ctrl+Alt+Z),
-/// opt-in Auto Grammar and candidate navigation (Tab / Up / Down / Enter / Esc / mouse click).
+/// Local Translate (Ctrl+Alt+L, offline), opt-in Auto Grammar and candidate navigation
+/// (Tab / Up / Down / Enter / Esc / mouse click).
 /// All state is guarded by <see cref="_gate"/> because several pipe listeners, timers and AI tasks run concurrently.
 /// Contract: every response's MarkedText is the full current composition.
 /// Text replacement in the document only ever happens through ReplaceBefore / ExpectSelection, which the
@@ -22,6 +23,7 @@ public sealed class KeyboardEngine
     private const int VK_DOWN = 0x28;
     private const int VK_OEM_7 = 0xDE; // ' "
     private const int VK_OEM_PLUS = 0xBB;
+    private const int VK_L = 0x4C;
     private const int VK_R = 0x52;
     private const int VK_Z = 0x5A;
 
@@ -188,6 +190,27 @@ public sealed class KeyboardEngine
         }
     }
 
+    /// <summary>Local Translate target: <c>auto</c>, <c>en</c>, or <c>my</c>.</summary>
+    public string LocalTranslationTarget
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var t = _settings.LocalTranslationTarget;
+                return t is "en" or "my" or "auto" ? t : "auto";
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                _settings.LocalTranslationTarget = value is "en" or "my" ? value : "auto";
+                SaveSettingsLocked();
+            }
+        }
+    }
+
     public MBoardSettings Settings { get { lock (_gate) return _settings; } }
     public bool IsBurmese { get { lock (_gate) return _isBurmese; } }
     public AISuggester AI => _ai;
@@ -200,7 +223,7 @@ public sealed class KeyboardEngine
     /// <summary>Raised (outside the lock is NOT guaranteed) — handlers must marshal with BeginInvoke, never block.</summary>
     public event Action<bool>? LanguageChanged;
     public event Action<IReadOnlyList<SuggestionItem>, int, int, int, int?>? CandidatesUpdated;
-    /// <summary>AI activity for the tray ✦ indicator: "rewriting", "grammar", "done", "failed" or null (idle).</summary>
+    /// <summary>AI / Local Translate activity for the tray indicator: "rewriting", "translating", "grammar", "done", "failed" or null (idle).</summary>
     public event Action<string?>? ActivityChanged;
     /// <summary>The user picked a "Configure AI…" row.</summary>
     public event Action? ConfigureAIRequested;
@@ -423,9 +446,11 @@ public sealed class KeyboardEngine
         _grammarTimer?.Dispose();
         _grammarTimer = null;
 
-        // Ctrl+Alt+R: AI Rewrite.  Ctrl+Alt+Z: undo the last Rewrite / Auto Grammar replacement.
+        // Ctrl+Alt+R: AI Rewrite.  Ctrl+Alt+L: Local Translate.  Ctrl+Alt+Z: undo last edit.
         if (req.Ctrl && req.Alt && !req.Shift && req.VkCode == VK_R)
             return StartRewrite(req);
+        if (req.Ctrl && req.Alt && !req.Shift && req.VkCode == VK_L)
+            return StartLocalTranslate(req);
         if (req.Ctrl && req.Alt && !req.Shift && req.VkCode == VK_Z)
             return UndoReplacement();
 
@@ -905,6 +930,131 @@ public sealed class KeyboardEngine
                 ClearCandidates();
                 return Unchanged(handled: true);
         }
+    }
+
+    // ---------------- Local Translate (Ctrl+Alt+L) — offline, no cloud
+
+    private KeyEventResponse StartLocalTranslate(KeyEventRequest req)
+    {
+        CancelRewriteLocked();
+        CancelGrammarLocked();
+        var pending = _composition.FinalizedText;
+        _composition.Clear();
+        ResetWordState();
+        var resp = new KeyEventResponse { Handled = true, CommitText = pending, MarkedText = "" };
+
+        if (!LocalTranslation.Ready)
+        {
+            ShowError(LocalTranslation.NotReadyMessage);
+            return resp;
+        }
+
+        RewriteSnapshot snapshot;
+        if (!string.IsNullOrEmpty(req.Selection))
+        {
+            snapshot = new RewriteSnapshot(req.Selection, "", IsSelection: true, _app);
+        }
+        else if (req.Before is null)
+        {
+            ShowError("Select the text first, then press Ctrl+Alt+L");
+            return resp;
+        }
+        else
+        {
+            var source = req.Before + pending;
+            int nl = source.LastIndexOfAny(new[] { '\n', '\r', '\u2029', '\u2028' });
+            if (nl < 0 && !req.BeforeIsStart && source.Length >= 1000)
+            {
+                ShowError(LocalTranslation.TooLongMessage);
+                return resp;
+            }
+            var paragraph = source[(nl + 1)..];
+            var core = paragraph.TrimEnd();
+            var trailing = paragraph[core.Length..];
+            core = core.TrimStart();
+            snapshot = new RewriteSnapshot(core, trailing, IsSelection: false, _app);
+        }
+
+        if (snapshot.Draft.Trim().Length == 0)
+        {
+            ShowError("Nothing to translate");
+            return resp;
+        }
+
+        BeginLocalTranslate(snapshot);
+        return resp;
+    }
+
+    /// <summary>Tray / menu entry for Local Translate (uses last document poke context via empty selection).</summary>
+    public void RequestLocalTranslate()
+    {
+        // Engine-driven path expects a key event with selection/before; tray uses a status message.
+        lock (_gate)
+        {
+            if (!LocalTranslation.Ready)
+            {
+                ShowError(LocalTranslation.NotReadyMessage);
+                return;
+            }
+            ShowCandidates(new List<SuggestionItem>
+            {
+                SuggestionItem.ActionRow("Select text, then press Ctrl+Alt+L", "dismiss"),
+            });
+        }
+    }
+
+    private void BeginLocalTranslate(RewriteSnapshot snap)
+    {
+        var configured = LocalTranslationTarget;
+        var target = LocalTranslation.TargetFor(snap.Draft, configured == "auto" ? null : configured);
+        _rewritePhase = RewritePhase.Pending;
+        _rewriteSnapshot = snap;
+        ShowCandidates(new List<SuggestionItem>
+        {
+            SuggestionItem.ActionRow($"Translate → {(target == "my" ? "Myanmar" : "English")}…  (Esc cancels)", "dismiss"),
+        });
+        ActivityChanged?.Invoke("translating");
+        Log("local-translate: start");
+
+        var cts = new CancellationTokenSource();
+        _rewriteCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var result = await LocalTranslation.TranslateAsync(snap.Draft, target, cts.Token).ConfigureAwait(false);
+                lock (_gate)
+                {
+                    if (cts.IsCancellationRequested || _rewriteCts != cts || _rewritePhase != RewritePhase.Pending) return;
+                    _rewritePhase = RewritePhase.Showing;
+                    ShowCandidates(new List<SuggestionItem>
+                    {
+                        new(result, result, IsAI: true) { Kind = CandidateKind.RewriteVariant, Label = "Translate ⇥" },
+                    }, selected: 0);
+                    ActivityChanged?.Invoke("done");
+                    Log("local-translate: ready");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                lock (_gate)
+                {
+                    if (_rewriteCts == cts) { _rewritePhase = RewritePhase.Idle; ActivityChanged?.Invoke(null); }
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_gate)
+                {
+                    if (cts.IsCancellationRequested || _rewriteCts != cts || _rewritePhase != RewritePhase.Pending) return;
+                    _rewritePhase = RewritePhase.Idle;
+                    var msg = ex is LocalTranslationException lt ? lt.Message : LocalTranslation.TranslateFailedMessage;
+                    ShowError(msg);
+                    ActivityChanged?.Invoke("failed");
+                    Log($"local-translate: failed ({msg})");
+                }
+            }
+        });
     }
 
     // ---------------- AI Rewrite (Ctrl+Alt+R)

@@ -1183,13 +1183,211 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     if (updFails == 0) Console.WriteLine("Signed-updater integrity fixtures PASSED!");
 }
 
+// --- Local Translate: SHA fail-closed + helper stubs + fact guards ---
+{
+    int ltFails = 0;
+    void CheckLt(string name, bool ok, string? detail = null)
+    {
+        if (ok) Console.WriteLine("  OK  " + name);
+        else
+        {
+            ltFails++;
+            fails++;
+            Console.Error.WriteLine("FAIL  " + name + (detail is null ? "" : " — " + detail));
+        }
+    }
+
+    // Fact guards (Mac LocalEditCheck.protectedFacts / weekdays)
+    CheckLt("number facts sorted",
+        string.Join("|", LocalEditCheck.ProtectedFacts("Quote is SGD 12,500 for AHU-3.")) == "12,500|AHU-3");
+    CheckLt("myanmar digits fold",
+        string.Join("|", LocalEditCheck.ProtectedFacts("Meet at ၁၂:၃၀")) == "12:30");
+    CheckLt("weekday monday", LocalEditCheck.Weekdays("Visit on Monday.").SequenceEqual(new[] { 0 }));
+    CheckLt("weekday myanmar friday", LocalEditCheck.Weekdays("သောကြာ").SequenceEqual(new[] { 4 }));
+    CheckLt("target auto EN→my", LocalTranslation.TargetFor("Hello world") == "my");
+    CheckLt("target auto MM→en", LocalTranslation.TargetFor("မင်္ဂလာပါ") == "en");
+    CheckLt("target configured en", LocalTranslation.TargetFor("မင်္ဂလာပါ", "en") == "en");
+    CheckLt("allow huggingface model URL",
+        LocalTranslation.IsAllowedModelUrl(
+            "https://huggingface.co/freococo/MyanmarTranslator-210M-Pro/resolve/a54829110fb5e663fadd427c13270fde8636060c/model.safetensors"));
+    CheckLt("block http model URL",
+        !LocalTranslation.IsAllowedModelUrl(
+            "http://huggingface.co/freococo/MyanmarTranslator-210M-Pro/resolve/a54829110fb5e663fadd427c13270fde8636060c/model.safetensors"));
+    CheckLt("block other model host",
+        !LocalTranslation.IsAllowedModelUrl("https://evil.example/model.safetensors"));
+
+    var fixtureRoot = Path.Combine(Path.GetTempPath(), "mboard-lt-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(fixtureRoot);
+    var prevRoot = LocalTranslation.RootOverride;
+    var prevHelper = LocalTranslation.HelperPathOverride;
+    var prevRun = LocalTranslation.RunHelperOverride;
+    var prevHttp = LocalTranslation.HttpHandlerFactory;
+    var prevReady = LocalTranslation.ReadyOverride;
+    try
+    {
+        LocalTranslation.RootOverride = () => fixtureRoot;
+        var helperPath = Path.Combine(fixtureRoot, "mboard-local-translator");
+        File.WriteAllText(helperPath, "fake-helper");
+        LocalTranslation.HelperPathOverride = () => helperPath;
+        LocalTranslation.ReadyOverride = null;
+
+        CheckLt("not ready without model pack", !LocalTranslation.Ready);
+
+        // SHA verify of a small fake "model" file
+        var goodBytes = System.Text.Encoding.UTF8.GetBytes("fake-model-bytes-v1");
+        var goodSha = LocalTranslation.Sha256HexOfBytes(goodBytes);
+        var goodPath = Path.Combine(fixtureRoot, "good.bin");
+        File.WriteAllBytes(goodPath, goodBytes);
+        CheckLt("good file verifies",
+            LocalTranslation.VerifyFileAsync(goodPath, goodBytes.Length, goodSha).GetAwaiter().GetResult());
+        CheckLt("bad size fails closed",
+            !LocalTranslation.VerifyFileAsync(goodPath, goodBytes.Length + 1, goodSha).GetAwaiter().GetResult());
+        CheckLt("bad sha fails closed",
+            !LocalTranslation.VerifyFileAsync(goodPath, goodBytes.Length, new string('0', 64)).GetAwaiter().GetResult());
+
+        // DownloadAndVerifyAsync via stub handler — mismatch refuses
+        {
+            var handler = new StubHttpHandler(System.Net.HttpStatusCode.OK, goodBytes);
+            using var client = new System.Net.Http.HttpClient(handler);
+            var dest = Path.Combine(fixtureRoot, "dl-good.bin");
+            LocalTranslation.DownloadAndVerifyAsync(client, "https://huggingface.co/freococo/MyanmarTranslator-210M-Pro/resolve/a54829110fb5e663fadd427c13270fde8636060c/tokenizer.model",
+                dest, goodBytes.Length, goodSha, default).GetAwaiter().GetResult();
+            CheckLt("download good SHA lands file", File.Exists(dest) && File.ReadAllBytes(dest).SequenceEqual(goodBytes));
+        }
+        {
+            var handler = new StubHttpHandler(System.Net.HttpStatusCode.OK, goodBytes);
+            using var client = new System.Net.Http.HttpClient(handler);
+            var dest = Path.Combine(fixtureRoot, "dl-bad.bin");
+            var threw = false;
+            try
+            {
+                LocalTranslation.DownloadAndVerifyAsync(client,
+                    "https://huggingface.co/freococo/MyanmarTranslator-210M-Pro/resolve/a54829110fb5e663fadd427c13270fde8636060c/tokenizer.model",
+                    dest, goodBytes.Length, new string('a', 64), default).GetAwaiter().GetResult();
+            }
+            catch (LocalTranslationException ex)
+            {
+                threw = ex.Message == LocalTranslation.VerifyFailedMessage;
+            }
+            CheckLt("download bad SHA fails closed", threw && !File.Exists(dest));
+        }
+        {
+            var handler = new StubHttpHandler(System.Net.HttpStatusCode.OK, goodBytes);
+            using var client = new System.Net.Http.HttpClient(handler);
+            var dest = Path.Combine(fixtureRoot, "dl-size.bin");
+            var threw = false;
+            try
+            {
+                LocalTranslation.DownloadAndVerifyAsync(client,
+                    "https://huggingface.co/freococo/MyanmarTranslator-210M-Pro/resolve/a54829110fb5e663fadd427c13270fde8636060c/tokenizer.model",
+                    dest, goodBytes.Length + 99, goodSha, default).GetAwaiter().GetResult();
+            }
+            catch (LocalTranslationException ex)
+            {
+                threw = ex.Message == LocalTranslation.VerifyFailedMessage;
+            }
+            CheckLt("download size mismatch fails closed", threw && !File.Exists(dest));
+        }
+
+        // Helper invocation stub + fact guard on translate (no 424 MB model in git)
+        LocalTranslation.ReadyOverride = () => true;
+
+        LocalTranslation.RunHelperOverride = (_, _, _, _) =>
+            Task.FromResult((0, "Visit on Tuesday."));
+        var factBlocked = false;
+        try
+        {
+            LocalTranslation.TranslateAsync("Visit on Monday.", "en").GetAwaiter().GetResult();
+        }
+        catch (LocalTranslationException ex)
+        {
+            factBlocked = ex.Message == LocalTranslation.ChangedFactMessage;
+        }
+        CheckLt("translate blocks weekday change", factBlocked);
+
+        LocalTranslation.RunHelperOverride = (_, _, _, _) =>
+            Task.FromResult((0, "Hello from stub"));
+        var okText = LocalTranslation.TranslateAsync("Hi", "my").GetAwaiter().GetResult();
+        CheckLt("translate stub success", okText == "Hello from stub");
+
+        LocalTranslation.RunHelperOverride = (_, _, _, _) =>
+            Task.FromResult((4, ""));
+        var tooLong = false;
+        try { LocalTranslation.TranslateAsync("long", "my").GetAwaiter().GetResult(); }
+        catch (LocalTranslationException ex) { tooLong = ex.Message == LocalTranslation.TooLongMessage; }
+        CheckLt("helper exit 4 → too long", tooLong);
+
+        LocalTranslation.RunHelperOverride = (_, _, _, _) =>
+            Task.FromResult((5, ""));
+        var failed = false;
+        try { LocalTranslation.TranslateAsync("x", "my").GetAwaiter().GetResult(); }
+        catch (LocalTranslationException ex) { failed = ex.Message == LocalTranslation.TranslateFailedMessage; }
+        CheckLt("helper failure fails closed", failed);
+
+        // KeyboardEngine Ctrl+Alt+L with stub
+        LocalTranslation.RunHelperOverride = (_, target, text, _) =>
+            Task.FromResult((0, target == "my" ? "မင်္ဂလာပါ" : "Hello"));
+        var engDir = Path.Combine(fixtureRoot, "engine");
+        Directory.CreateDirectory(engDir);
+        var eng = new KeyboardEngine(dataDirectory: engDir);
+        List<SuggestionItem>? shown = null;
+        eng.CandidatesUpdated += (items, _, _, _, _) => shown = items.ToList();
+        var resp = eng.HandleRequest(new KeyEventRequest
+        {
+            VkCode = 0x4C, // L
+            Ctrl = true,
+            Alt = true,
+            Selection = "Hello",
+            SecureField = false,
+        });
+        CheckLt("Ctrl+Alt+L handled", resp.Handled);
+        // Wait briefly for async translate
+        for (int i = 0; i < 50 && (shown is null || shown.All(s => s.Kind == CandidateKind.Action)); i++)
+            Thread.Sleep(20);
+        CheckLt("Ctrl+Alt+L shows translate row",
+            shown is { Count: > 0 } && shown.Any(s => s.Kind == CandidateKind.RewriteVariant && s.Title == "မင်္ဂလာပါ"),
+            shown is null ? "null" : string.Join(" | ", shown.Select(s => s.Kind + ":" + s.Title)));
+    }
+    finally
+    {
+        LocalTranslation.RootOverride = prevRoot;
+        LocalTranslation.HelperPathOverride = prevHelper;
+        LocalTranslation.RunHelperOverride = prevRun;
+        LocalTranslation.HttpHandlerFactory = prevHttp;
+        LocalTranslation.ReadyOverride = prevReady;
+        try { Directory.Delete(fixtureRoot, true); } catch { }
+    }
+
+    if (ltFails == 0) Console.WriteLine("Local Translate fixtures PASSED!");
+}
+
 if (fails > 0)
 {
     Console.Error.WriteLine($"{fails} test(s) failed.");
     return 1;
 }
-Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement + privacy + signed-updater tests PASSED!");
+Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement + privacy + signed-updater + local-translate tests PASSED!");
 return 0;
+
+sealed class StubHttpHandler : System.Net.Http.HttpMessageHandler
+{
+    private readonly System.Net.HttpStatusCode _status;
+    private readonly byte[] _body;
+    public StubHttpHandler(System.Net.HttpStatusCode status, byte[] body)
+    {
+        _status = status;
+        _body = body;
+    }
+    protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(
+        System.Net.Http.HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var response = new System.Net.Http.HttpResponseMessage(_status)
+        {
+            Content = new System.Net.Http.ByteArrayContent(_body),
+        };
+        return Task.FromResult(response);
+    }
+}
 
 sealed class FakeAuthenticode : UpdateIntegrity.IAuthenticodeVerifier
 {
