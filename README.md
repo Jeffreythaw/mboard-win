@@ -7,9 +7,17 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 - **`src/MBoard.Server/` (C# .NET 8 Windows WPF/Tray Host)**: Named Pipe server (`\\.\pipe\MBoardWinEngine`), System Tray (`MM`/`EN`, `Shift+Space` toggle), and host for candidate popup & AI suggestions.
 - **`tests/MBoard.Core.Tests/`**: Pyidaungsu MM typing tests (ported from `mboard-mac`), Burmese/English suggestion tests, AI key rotation tests and `KeyboardEngine` tests that simulate a TSF host (Shift handling, Tab/Esc/click, EN mode).
 
+## What's new in 0.7.1
+
+Marketing version **0.7.1**. Replace the **0.7.0** installer.
+
+- **Installer PE `FileVersion`:** setup exe no longer shows `0.0.0.0` in Explorer (Inno `VersionInfoVersion` / `VersionInfoProductVersion` from `AppVersion`; CI asserts).
+- **Hotkeys without composition:** `Ctrl+Alt+L` (Local Translate) and `Alt+Shift+Space` (temporary English) work when no Burmese composition is active (TSF `WantsKey` whitelist).
+- Tray about line, **Diagnostics…**, csproj, TSF `.rc`, and installer `AppVersion` stay in sync at **0.7.1**.
+
 ## What's new in 0.7.0 — macOS 0.7.x parity line
 
-Marketing version **0.7.0** (first Windows 0.7 line). Tray about line, **Diagnostics…**, csproj, TSF `.rc`, and installer `AppVersion` stay in sync.
+Marketing version **0.7.0** (first Windows 0.7 line).
 
 - **Learns your words** (Burmese + English): picks and typed words with a 30-day half-life and preceding-word context (`learned-words.json`), personal next-word pairs (`learned-bigrams.json`). Tray → *Learn My Words* / *Clear Learned Words…*.
 - **Smarter suggestions** (ported from mboard-mac): conversational Burmese list with speech-ending ranking, updated `BurmeseWords.txt`, **myWord corpus frequency ranking** (`BurmeseWordFreq.txt`) so everyday words lead dictionary matches, Burmese/English trigram + next-word phrase maps, ranked work/engineering vocabulary.
@@ -54,7 +62,7 @@ Earlier Windows baseline before the 0.7.x parity line (learning, suggestions, ar
 
 ## Download & Install (Windows 10/11 x64)
 
-1. Download **`MBoard-Setup-v0.7.0-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
+1. Download **`MBoard-Setup-v0.7.1-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
 2. Double-click the installer (self-contained — no separate .NET Desktop Runtime install required). Setup automatically:
    - installs `MBoard.Server.exe`, `MBoardTSF.dll`, and the `Masterpiece Yay Chan Zin` Burmese font,
    - registers `MBoardTSF.dll` with Windows Text Services Framework (`regsvr32`),

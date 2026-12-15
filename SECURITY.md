@@ -15,7 +15,7 @@ Please report security problems privately. On GitHub, open this repository's **S
 
 ## What to include
 
-- MBoard version (tray tip / Diagnostics / installer, e.g. **0.7.0**), Windows version, and CPU architecture (x64).
+- MBoard version (tray tip / Diagnostics / installer, e.g. **0.7.1**), Windows version, and CPU architecture (x64).
 - The host app and its version.
 - Steps that reproduce the problem, using invented text.
 
