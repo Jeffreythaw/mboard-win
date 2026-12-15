@@ -4,9 +4,9 @@ namespace MBoard.Core;
 /// Platform-neutral MBoard key engine (behaviour ported from mboard-mac MBoardInputController,
 /// SmartSuggester, RewriteController and AutoGrammarController):
 /// Burmese composition + suggestions, English observe-only suggestions with typo / contraction fixes,
-/// personal learning, arithmetic, text replacements, AI Rewrite (Ctrl+Alt+R / undo Ctrl+Alt+Z),
-/// Local Translate (Ctrl+Alt+L, offline), opt-in Auto Grammar and candidate navigation
-/// (Tab / Up / Down / Enter / Esc / mouse click).
+/// personal learning, arithmetic, text replacements, AI Writing panel (Ctrl+Alt+R, local-first),
+/// optional cloud Gemini Rewrite, Local Translate (Ctrl+Alt+L), opt-in Auto Grammar and candidate
+/// navigation (Tab / Up / Down / Enter / Esc / mouse click / ←→ tabs).
 /// All state is guarded by <see cref="_gate"/> because several pipe listeners, timers and AI tasks run concurrently.
 /// Contract: every response's MarkedText is the full current composition.
 /// Text replacement in the document only ever happens through ReplaceBefore / ExpectSelection, which the
@@ -19,13 +19,16 @@ public sealed class KeyboardEngine
     private const int VK_RETURN = 0x0D;
     private const int VK_ESCAPE = 0x1B;
     private const int VK_SPACE = 0x20;
+    private const int VK_LEFT = 0x25;
     private const int VK_UP = 0x26;
+    private const int VK_RIGHT = 0x27;
     private const int VK_DOWN = 0x28;
     private const int VK_OEM_7 = 0xDE; // ' "
     private const int VK_OEM_PLUS = 0xBB;
     private const int VK_L = 0x4C;
     private const int VK_R = 0x52;
     private const int VK_Z = 0x5A;
+    private const int VK_1 = 0x31;
 
     private readonly object _gate = new();
     private readonly BurmeseComposition _composition = new();
@@ -75,13 +78,19 @@ public sealed class KeyboardEngine
     private string? _keptShortcutAt;
     private (string Inserted, string Original)? _undoSlot;
 
-    // Rewrite session
-    private enum RewritePhase { Idle, AwaitConfirm, Pending, Showing }
+    // Rewrite / AI Writing session
+    private enum RewritePhase { Idle, AwaitConfirm, Pending, Showing, WritingPanel }
     private sealed record RewriteSnapshot(string Draft, string Trailing, bool IsSelection, string App);
+    private enum WritingSetup { None, NeedsDownload, Downloading }
     private RewritePhase _rewritePhase;
     private RewriteSnapshot? _rewriteSnapshot;
     private CancellationTokenSource? _rewriteCts;
     private readonly HashSet<string> _sessionConfirmedApps = new(StringComparer.OrdinalIgnoreCase);
+    private LocalWritingTab _writingTab = LocalWritingTab.Improve;
+    private WritingSetup _writingSetup = WritingSetup.None;
+    private LocalWritingTab? _writingReopenTab;
+    /// <summary>Tray / UI: Qwen model download in progress.</summary>
+    public static bool IsDownloadingRewriteModel { get; set; }
 
     // Auto Grammar
     private long _grammarGen;
@@ -446,7 +455,7 @@ public sealed class KeyboardEngine
         _grammarTimer?.Dispose();
         _grammarTimer = null;
 
-        // Ctrl+Alt+R: AI Rewrite.  Ctrl+Alt+L: Local Translate.  Ctrl+Alt+Z: undo last edit.
+        // Ctrl+Alt+R: AI Writing panel (local).  Ctrl+Alt+L: Local Translate.  Ctrl+Alt+Z: undo.
         if (req.Ctrl && req.Alt && !req.Shift && req.VkCode == VK_R)
             return StartRewrite(req);
         if (req.Ctrl && req.Alt && !req.Shift && req.VkCode == VK_L)
@@ -489,6 +498,18 @@ public sealed class KeyboardEngine
             CancelRewriteLocked();
             _oneWordEnglish = false;
             return CommitAndPassThrough();
+        }
+
+        // AI Writing panel: ←/→ tabs, digits 1–6, ↑/↓ option, Enter/Tab pick, Esc close.
+        if (_rewritePhase == RewritePhase.WritingPanel)
+        {
+            if (req.VkCode == VK_LEFT) { SwitchWritingTab(-1); return Unchanged(handled: true); }
+            if (req.VkCode == VK_RIGHT) { SwitchWritingTab(1); return Unchanged(handled: true); }
+            if (req.VkCode is >= VK_1 and <= VK_1 + 5)
+            {
+                int digit = req.VkCode - VK_1;
+                return PickWritingOption(digit, req);
+            }
         }
 
         // Candidate popup keyboard navigation (Up / Down / Tab / Enter / Esc)
@@ -918,19 +939,56 @@ public sealed class KeyboardEngine
                     _settings.RewriteConfirmedApps.Add(snap.App);
                     SaveSettingsLocked();
                 }
-                BeginRewrite(snap);
+                BeginCloudRewrite(snap);
+                return Unchanged(handled: true);
+            case "confirm-writing" when _rewritePhase == RewritePhase.AwaitConfirm && _rewriteSnapshot is RewriteSnapshot writingSnap:
+                if (RewriteCfg.IsBrowser(writingSnap.App)) _sessionConfirmedApps.Add(writingSnap.App);
+                else if (!_settings.RewriteConfirmedApps.Contains(writingSnap.App, StringComparer.OrdinalIgnoreCase))
+                {
+                    _settings.RewriteConfirmedApps.Add(writingSnap.App);
+                    SaveSettingsLocked();
+                }
+                ShowWritingPanel(writingSnap, LocalWritingTab.Improve);
+                return Unchanged(handled: true);
+            case "writing-noop":
                 return Unchanged(handled: true);
             case "configure":
                 CancelRewriteLocked();
                 ClearCandidates();
                 ThreadPool.QueueUserWorkItem(_ => ConfigureAIRequested?.Invoke());
                 return Unchanged(handled: true);
+            case "local-back" when _rewriteSnapshot is RewriteSnapshot backSnap:
+                ShowWritingPanel(backSnap, _writingReopenTab ?? LocalWritingTab.Improve);
+                return Unchanged(handled: true);
+            case "writing-setup-download":
+                CancelRewriteLocked();
+                ClearCandidates();
+                ThreadPool.QueueUserWorkItem(_ => RewriteSetupRequested?.Invoke(true));
+                return Unchanged(handled: true);
+            case "writing-setup-skip":
+                CancelRewriteLocked();
+                ClearCandidates();
+                return Unchanged(handled: true);
             default:
+                if (actionId.StartsWith("writing-pick-", StringComparison.Ordinal)
+                    && int.TryParse(actionId["writing-pick-".Length..], out int pick))
+                    return PickWritingOption(pick, req);
+                if (actionId.StartsWith("writing-tab-", StringComparison.Ordinal)
+                    && int.TryParse(actionId["writing-tab-".Length..], out int tabIdx)
+                    && tabIdx >= 0 && tabIdx < LocalWritingActions.AllTabs.Count)
+                {
+                    _writingTab = LocalWritingActions.AllTabs[tabIdx];
+                    EmitWritingPanel();
+                    return Unchanged(handled: true);
+                }
                 CancelRewriteLocked();
                 ClearCandidates();
                 return Unchanged(handled: true);
         }
     }
+
+    /// <summary>Tray: open Local Models setup for Qwen download.</summary>
+    public event Action<bool>? RewriteSetupRequested;
 
     // ---------------- Local Translate (Ctrl+Alt+L) — offline, no cloud
 
@@ -1057,9 +1115,24 @@ public sealed class KeyboardEngine
         });
     }
 
-    // ---------------- AI Rewrite (Ctrl+Alt+R)
+    // ---------------- AI Writing panel (Ctrl+Alt+R) — local-first; cloud is optional tray path
 
-    private KeyEventResponse StartRewrite(KeyEventRequest req)
+    private KeyEventResponse StartRewrite(KeyEventRequest req) => StartWritingPanel(req);
+
+    /// <summary>Tray / tests: hint for AI Writing hotkey.</summary>
+    public void RequestAiWriting()
+    {
+        lock (_gate)
+        {
+            ShowCandidates(new List<SuggestionItem>
+            {
+                SuggestionItem.ActionRow("Select text, then press Ctrl+Alt+R", "dismiss"),
+            });
+        }
+    }
+
+    /// <summary>Optional cloud Gemini Rewrite (not the default Ctrl+Alt+R path).</summary>
+    public KeyEventResponse StartCloudRewrite(KeyEventRequest req)
     {
         CancelRewriteLocked();
         CancelGrammarLocked();
@@ -1072,7 +1145,7 @@ public sealed class KeyboardEngine
 
         if (!cfg.RewriteEnabled)
         {
-            ShowError("AI Rewrite is off — enable it from the tray menu");
+            ShowError("Cloud AI Rewrite is off — enable it from the tray menu");
             return resp;
         }
         if (!AIReady)
@@ -1086,35 +1159,9 @@ public sealed class KeyboardEngine
             return resp;
         }
 
-        RewriteSnapshot snapshot;
-        if (!string.IsNullOrEmpty(req.Selection))
+        if (!TryBuildRewriteSnapshot(req, pending, cfg, app, out var snapshot, out var err))
         {
-            snapshot = new RewriteSnapshot(req.Selection, "", IsSelection: true, app);
-        }
-        else if (req.Before is null)
-        {
-            ShowError("Select the text first, then press Ctrl+Alt+R");
-            return resp;
-        }
-        else
-        {
-            var source = req.Before + pending;
-            int nl = source.LastIndexOfAny(new[] { '\n', '\r', '\u2029', '\u2028' });
-            if (nl < 0 && !req.BeforeIsStart && source.Length >= 1000)
-            {
-                ShowError($"Draft too long (max {cfg.MaxSourceScalars} chars)");
-                return resp;
-            }
-            var paragraph = source[(nl + 1)..];
-            var core = paragraph.TrimEnd();
-            var trailing = paragraph[core.Length..];
-            core = core.TrimStart();
-            snapshot = new RewriteSnapshot(core, trailing, IsSelection: false, app);
-        }
-
-        if (snapshot.Draft.Trim().Length == 0)
-        {
-            ShowError("Nothing to rewrite");
+            ShowError(err!);
             return resp;
         }
 
@@ -1125,7 +1172,9 @@ public sealed class KeyboardEngine
         {
             _rewritePhase = RewritePhase.AwaitConfirm;
             var name = string.IsNullOrEmpty(app) ? "this app" : app;
-            var label = cfg.IsBrowser(app) ? $"Allow AI Rewrite in {name} this session? (Tab)" : $"Allow AI Rewrite in {name}? (Tab)";
+            var label = cfg.IsBrowser(app)
+                ? $"Allow cloud AI Rewrite in {name} this session? (Tab)"
+                : $"Allow cloud AI Rewrite in {name}? (Tab)";
             ShowCandidates(new List<SuggestionItem>
             {
                 SuggestionItem.ActionRow(label, "confirm-app"),
@@ -1133,8 +1182,304 @@ public sealed class KeyboardEngine
             });
             return resp;
         }
-        BeginRewrite(snapshot);
+
+        BeginCloudRewrite(snapshot);
         return resp;
+    }
+
+    private KeyEventResponse StartWritingPanel(KeyEventRequest req)
+    {
+        CancelRewriteLocked();
+        CancelGrammarLocked();
+        var pending = _composition.FinalizedText;
+        _composition.Clear();
+        ResetWordState();
+        var resp = new KeyEventResponse { Handled = true, CommitText = pending, MarkedText = "" };
+        var cfg = RewriteCfg;
+        var app = _app;
+
+        if (!cfg.RewriteEnabled)
+        {
+            ShowError("AI Writing is off — enable it from the tray menu");
+            return resp;
+        }
+        if (!cfg.IsRewriteAllowed(app))
+        {
+            ShowError("AI Writing not enabled for this app");
+            return resp;
+        }
+
+        if (!TryBuildRewriteSnapshot(req, pending, cfg, app, out var snapshot, out var err))
+        {
+            ShowError(err!);
+            return resp;
+        }
+
+        var reason = RewriteMasking.BlockReason(snapshot.Draft, cfg.MaxSourceScalars);
+        if (reason != RewriteBlockReason.None)
+        {
+            ShowError(reason switch
+            {
+                RewriteBlockReason.Empty => "Nothing to rewrite",
+                RewriteBlockReason.TooLong => $"Draft too long (max {cfg.MaxSourceScalars} chars)",
+                RewriteBlockReason.HandleOrUrl => "Remove @ / links, then retry",
+                RewriteBlockReason.Path => "Remove file paths, then retry",
+                _ => "Looks like a secret — Rewrite disabled",
+            });
+            return resp;
+        }
+
+        bool confirmed = _sessionConfirmedApps.Contains(app)
+                         || (!cfg.IsBrowser(app) && _settings.RewriteConfirmedApps.Contains(app, StringComparer.OrdinalIgnoreCase));
+        _rewriteSnapshot = snapshot;
+        if (!confirmed)
+        {
+            _rewritePhase = RewritePhase.AwaitConfirm;
+            var name = string.IsNullOrEmpty(app) ? "this app" : app;
+            var label = cfg.IsBrowser(app)
+                ? $"Allow AI Writing in {name} this session? (Tab)"
+                : $"Allow AI Writing in {name}? (Tab)";
+            ShowCandidates(new List<SuggestionItem>
+            {
+                SuggestionItem.ActionRow(label, "confirm-writing"),
+                SuggestionItem.ActionRow("Esc cancels", "dismiss"),
+            });
+            return resp;
+        }
+
+        ShowWritingPanel(snapshot, LocalWritingTab.Improve);
+        return resp;
+    }
+
+    private bool TryBuildRewriteSnapshot(
+        KeyEventRequest req, string pending, RewriteConfig cfg, string app,
+        out RewriteSnapshot snapshot, out string? error)
+    {
+        snapshot = null!;
+        error = null;
+        if (!string.IsNullOrEmpty(req.Selection))
+        {
+            snapshot = new RewriteSnapshot(req.Selection, "", IsSelection: true, app);
+        }
+        else if (req.Before is null)
+        {
+            error = "Select the text first, then press Ctrl+Alt+R";
+            return false;
+        }
+        else
+        {
+            var source = req.Before + pending;
+            int nl = source.LastIndexOfAny(new[] { '\n', '\r', '\u2029', '\u2028' });
+            if (nl < 0 && !req.BeforeIsStart && source.Length >= 1000)
+            {
+                error = $"Draft too long (max {cfg.MaxSourceScalars} chars)";
+                return false;
+            }
+            var paragraph = source[(nl + 1)..];
+            var core = paragraph.TrimEnd();
+            var trailing = paragraph[core.Length..];
+            core = core.TrimStart();
+            snapshot = new RewriteSnapshot(core, trailing, IsSelection: false, app);
+        }
+
+        if (snapshot.Draft.Trim().Length == 0)
+        {
+            error = "Nothing to rewrite";
+            return false;
+        }
+        return true;
+    }
+
+    private void ShowWritingPanel(RewriteSnapshot snap, LocalWritingTab tab)
+    {
+        _rewriteSnapshot = snap;
+        _rewritePhase = RewritePhase.WritingPanel;
+        _writingTab = tab;
+        _writingReopenTab = tab;
+        if (LocalRewrite.QwenReady || LocalRewrite.OllamaSeen) _writingSetup = WritingSetup.None;
+        else if (IsDownloadingRewriteModel) _writingSetup = WritingSetup.Downloading;
+        else _writingSetup = WritingSetup.NeedsDownload;
+        EmitWritingPanel();
+        _ = Task.Run(async () =>
+        {
+            var seen = await LocalRewrite.OllamaReachableAsync().ConfigureAwait(false);
+            LocalRewrite.OllamaSeen = seen;
+        });
+    }
+
+    private void EmitWritingPanel()
+    {
+        var rows = new List<SuggestionItem>
+        {
+            SuggestionItem.ActionRow(
+                $"{_writingTab.Title()} · ←/→ tabs · Esc close · on this PC",
+                "writing-noop"),
+        };
+
+        bool needsSetup = _writingSetup != WritingSetup.None && _writingTab != LocalWritingTab.Translate;
+        if (needsSetup)
+        {
+            switch (_writingSetup)
+            {
+                case WritingSetup.NeedsDownload:
+                    rows.Add(SuggestionItem.ActionRow("Download Qwen 4B (2.5 GB) for offline AI Writing", "writing-setup-download"));
+                    rows.Add(SuggestionItem.ActionRow("Skip", "writing-setup-skip"));
+                    break;
+                case WritingSetup.Downloading:
+                    rows.Add(SuggestionItem.ActionRow("Downloading Qwen 4B… see tray → Local Models", "dismiss"));
+                    break;
+                case WritingSetup.None:
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException();
+            }
+        }
+        else
+        {
+            var actions = _writingTab.Actions();
+            for (int i = 0; i < actions.Count; i++)
+            {
+                var a = actions[i];
+                rows.Add(SuggestionItem.ActionRow($"{i + 1}  {a.Title()}", $"writing-pick-{i}"));
+            }
+        }
+
+        ShowCandidates(rows, selected: Math.Min(1, rows.Count - 1));
+    }
+
+    private void SwitchWritingTab(int delta)
+    {
+        var all = LocalWritingActions.AllTabs;
+        int i = all.ToList().IndexOf(_writingTab);
+        if (i < 0) i = 0;
+        _writingTab = all[(i + delta + all.Count) % all.Count];
+        EmitWritingPanel();
+    }
+
+    private KeyEventResponse PickWritingOption(int index, KeyEventRequest req)
+    {
+        if (_rewritePhase != RewritePhase.WritingPanel || _rewriteSnapshot is not RewriteSnapshot snap)
+            return Unchanged(handled: true);
+
+        bool needsSetup = _writingSetup != WritingSetup.None && _writingTab != LocalWritingTab.Translate;
+        if (needsSetup)
+        {
+            if (_writingSetup == WritingSetup.NeedsDownload && index == 0)
+                return RunAction("writing-setup-download", req);
+            return RunAction("writing-setup-skip", req);
+        }
+
+        var actions = _writingTab.Actions();
+        if (index < 0 || index >= actions.Count) return Unchanged(handled: true);
+        RunLocalWriting(actions[index], snap);
+        return Unchanged(handled: true);
+    }
+
+    private void RunLocalWriting(LocalWritingAction action, RewriteSnapshot snap)
+    {
+        _writingReopenTab = action.Tab();
+        if (action.IsTranslation() && !LocalTranslation.Ready)
+        {
+            _rewritePhase = RewritePhase.Showing;
+            ShowCandidates(new List<SuggestionItem>
+            {
+                SuggestionItem.ActionRow(LocalTranslation.NotReadyMessage, "dismiss"),
+                SuggestionItem.ActionRow("← More options", "local-back"),
+            });
+            return;
+        }
+
+        _rewritePhase = RewritePhase.Pending;
+        _rewriteSnapshot = snap;
+        var working = action == LocalWritingAction.Grammar ? "Checking English grammar on this PC…"
+            : action.IsTranslation() ? "Translating on this PC…" : $"{action.ResultLabel()} on this PC…";
+        ShowCandidates(new List<SuggestionItem> { SuggestionItem.ActionRow(working, "dismiss") });
+        ActivityChanged?.Invoke(action.IsTranslation() ? "translating" : "rewriting");
+        Log($"ai-writing: {action}");
+
+        var configured = LocalTranslationTarget;
+        var target = action.TranslationTarget()
+            ?? LocalTranslation.TargetFor(snap.Draft, configured == "auto" ? null : configured);
+
+        var cts = new CancellationTokenSource();
+        _rewriteCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                string result;
+                IReadOnlyList<string> warnings = Array.Empty<string>();
+                var engineName = "";
+                if (action.IsTranslation())
+                {
+                    result = await LocalTranslation.TranslateAsync(snap.Draft, target, cts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    var edit = await LocalGrammar.EditAsync(snap.Draft, action, cts.Token).ConfigureAwait(false);
+                    result = edit.Text;
+                    warnings = edit.Warnings;
+                    engineName = edit.Engine.ShortLabel();
+                }
+
+                lock (_gate)
+                {
+                    if (cts.IsCancellationRequested || _rewriteCts != cts || _rewritePhase != RewritePhase.Pending) return;
+                    var back = new List<SuggestionItem> { SuggestionItem.ActionRow("← More options", "local-back") };
+                    if (!action.IsTranslation() && result == snap.Draft.Trim())
+                    {
+                        _rewritePhase = RewritePhase.Showing;
+                        var msg = action == LocalWritingAction.Grammar
+                            ? "No grammar corrections suggested"
+                            : "No changes suggested";
+                        ShowCandidates(new List<SuggestionItem> { SuggestionItem.ActionRow(msg, "dismiss") }
+                            .Concat(back).ToList());
+                        ActivityChanged?.Invoke("done");
+                        return;
+                    }
+
+                    _rewritePhase = RewritePhase.Showing;
+                    var baseLabel = action.IsTranslation() ? "Local" : action.ShortTitle();
+                    var tone = engineName.Length == 0 ? baseLabel : baseLabel + " · " + engineName;
+                    var rows = new List<SuggestionItem>
+                    {
+                        new(result, result, IsAI: true) { Kind = CandidateKind.RewriteVariant, Label = tone + " ⇥" },
+                    };
+                    foreach (var w in warnings)
+                        rows.Add(SuggestionItem.ActionRow(w, "dismiss"));
+                    rows.AddRange(back);
+                    ShowCandidates(rows, selected: 0);
+                    ActivityChanged?.Invoke("done");
+                    Log("ai-writing: ready");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                lock (_gate)
+                {
+                    if (_rewriteCts == cts) { _rewritePhase = RewritePhase.Idle; ActivityChanged?.Invoke(null); }
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_gate)
+                {
+                    if (cts.IsCancellationRequested || _rewriteCts != cts || _rewritePhase != RewritePhase.Pending) return;
+                    _rewritePhase = RewritePhase.Showing;
+                    var msg = ex.Message;
+                    if (string.IsNullOrWhiteSpace(msg)) msg = LocalRewrite.SetupMessage;
+                    ShowCandidates(new List<SuggestionItem>
+                    {
+                        SuggestionItem.ActionRow(msg, "dismiss"),
+                        SuggestionItem.ActionRow("← More options", "local-back"),
+                    });
+                    ActivityChanged?.Invoke("failed");
+                    Log($"ai-writing: failed ({msg})");
+                    if (!action.IsTranslation() && msg == LocalRewrite.SetupMessage)
+                        ThreadPool.QueueUserWorkItem(_ => RewriteSetupRequested?.Invoke(false));
+                }
+            }
+        });
     }
 
     private void ShowError(string message)
@@ -1143,7 +1488,7 @@ public sealed class KeyboardEngine
         ActivityChanged?.Invoke("failed");
     }
 
-    private void BeginRewrite(RewriteSnapshot snap)
+    private void BeginCloudRewrite(RewriteSnapshot snap)
     {
         var cfg = RewriteCfg;
         var reason = RewriteMasking.BlockReason(snap.Draft, cfg.MaxSourceScalars);

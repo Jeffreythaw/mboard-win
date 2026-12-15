@@ -3,17 +3,30 @@ using System.Text.RegularExpressions;
 namespace MBoard.Core;
 
 /// <summary>
-/// Port of mboard-mac LocalEditCheck helpers: Auto Grammar <c>addedWords</c>, and
-/// Local Translate fact guards (<c>protectedFacts</c> / <c>weekdays</c>).
-/// Full Local Writing assess/verdict lands with the AI Writing panel slice.
+/// Port of mboard-mac LocalEditCheck: Auto Grammar <c>addedWords</c>, Local Translate
+/// fact guards, and AI Writing panel assess/verdict (numbers/times/codes/weekdays).
 /// </summary>
 public static class LocalEditCheck
 {
     public const string ChangedFactMessage = "A number, reference code or weekday changed. Nothing was replaced.";
+    public const string ChangedQualifierMessage = "The edit may have changed a fact or qualifier. Nothing was replaced.";
+
+    public abstract record Verdict
+    {
+        public sealed record Ok : Verdict;
+        /// <summary>Shown under the preview; the user still decides with Tab.</summary>
+        public sealed record Warn(IReadOnlyList<string> Messages) : Verdict;
+        /// <summary>Nothing is shown to insert.</summary>
+        public sealed record Block(string Message) : Verdict;
+    }
 
     private static readonly Regex FactRe = new(
         @"[A-Z][A-Z0-9]*(?:[-/][A-Z0-9]+)+|[0-9]+(?:[.,:/-][0-9]+)*",
         RegexOptions.Compiled);
+
+    private static readonly Regex QualifierRe = new(
+        @"\b(?:not|no|never|none|without|except|unless|if|tentative|estimated|pending|only|may|might|could|must|subject to|excluding|including|sgd|usd|myr|gst|vat)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly (string English, string Myanmar)[] WeekdayPairs =
     {
@@ -48,6 +61,16 @@ public static class LocalEditCheck
             if (en || value.Contains(myanmar, StringComparison.Ordinal))
                 found.Add(i);
         }
+        return found;
+    }
+
+    /// <summary>Negations, conditions, hedges and currencies whose loss changes meaning.</summary>
+    public static List<string> Qualifiers(string input)
+    {
+        var normal = input.Replace('’', '\'').ToLowerInvariant();
+        normal = Regex.Replace(normal, @"[a-z]+n't\b", "not");
+        var found = QualifierRe.Matches(normal).Select(m => m.Value.ToLowerInvariant()).ToList();
+        found.Sort(StringComparer.Ordinal);
         return found;
     }
 
@@ -128,4 +151,93 @@ public static class LocalEditCheck
         }
         return added;
     }
+
+    /// <summary>Per AI Writing option (see <see cref="LocalWritingAction"/> check).</summary>
+    public static Verdict Assess(string source, string result, LocalWritingCheck check)
+    {
+        switch (check)
+        {
+            case LocalWritingCheck.Grammar:
+                return Assess(source, result, rewrite: false);
+            case LocalWritingCheck.Faithful:
+                return Assess(source, result, rewrite: true);
+            case LocalWritingCheck.Reworded:
+            {
+                var trimmed = result.Trim();
+                if (trimmed.Length == 0)
+                    return new Verdict.Block("The local model returned nothing. Nothing was replaced.");
+                if (!ProtectedFacts(source).SequenceEqual(ProtectedFacts(trimmed))
+                    || !Weekdays(source).SequenceEqual(Weekdays(trimmed)))
+                    return new Verdict.Block(ChangedFactMessage);
+                // Tone/style may add "could" or "please"; only a changed negation matters.
+                var negations = new HashSet<string>(StringComparer.Ordinal)
+                    { "not", "no", "never", "none", "without", "except", "unless" };
+                var before = Qualifiers(source).Where(negations.Contains).ToList();
+                var after = Qualifiers(trimmed).Where(negations.Contains).ToList();
+                return before.SequenceEqual(after)
+                    ? new Verdict.Ok()
+                    : new Verdict.Warn(new[] { "⚠ Check: a negation such as “not” changed" });
+            }
+            case LocalWritingCheck.Reply:
+            {
+                var trimmed = result.Trim();
+                if (trimmed.Length == 0)
+                    return new Verdict.Block("The local model returned nothing.");
+                var known = ProtectedFacts(source).ToHashSet(StringComparer.Ordinal);
+                var days = Weekdays(source).ToHashSet();
+                var invented = ProtectedFacts(trimmed).Where(f => !known.Contains(f)).ToList();
+                if (invented.Count > 0 || Weekdays(trimmed).Any(d => !days.Contains(d)))
+                    return new Verdict.Block("The reply made up a number, time or day. Nothing was inserted.");
+                return trimmed.Contains("[ ]", StringComparison.Ordinal)
+                    ? new Verdict.Warn(new[] { "⚠ Fill in the [ ] before sending" })
+                    : new Verdict.Ok();
+            }
+            default:
+                throw new ArgumentOutOfRangeException(nameof(check), check, null);
+        }
+    }
+
+    public static Verdict Assess(string source, string result, bool rewrite)
+    {
+        var trimmed = result.Trim();
+        if (trimmed.Length == 0)
+            return new Verdict.Block("The local model returned nothing. Nothing was replaced.");
+        // Hard block in every mode: numbers, reference codes and weekdays must survive.
+        if (!ProtectedFacts(source).SequenceEqual(ProtectedFacts(trimmed))
+            || !Weekdays(source).SequenceEqual(Weekdays(trimmed)))
+            return new Verdict.Block(ChangedFactMessage);
+
+        var ratio = (double)trimmed.Length / Math.Max(1, source.Length);
+        var lengthOk = source.Length < 40 || (ratio <= 1.5 && ratio >= 0.65);
+        var qualifiersOk = Qualifiers(source).SequenceEqual(Qualifiers(trimmed));
+        var added = AddedWords(source, trimmed);
+
+        if (!rewrite)
+        {
+            if (!lengthOk || !qualifiersOk) return new Verdict.Block(ChangedQualifierMessage);
+            return added.Count == 0
+                ? new Verdict.Ok()
+                : new Verdict.Warn(new[] { "⚠ Check: added " + Quoted(added) });
+        }
+
+        var warnings = new List<string>();
+        if (added.Count > 0) warnings.Add("⚠ Check: added " + Quoted(added));
+        if (!qualifiersOk)
+        {
+            var before = Qualifiers(source);
+            var after = Qualifiers(trimmed);
+            var lost = before.Where(q => before.Count(x => x == q) > after.Count(x => x == q)).ToList();
+            var gained = after.Where(q => after.Count(x => x == q) > before.Count(x => x == q)).ToList();
+            var changed = lost.Concat(gained).Distinct(StringComparer.Ordinal).ToList();
+            warnings.Add("⚠ Check: changed " + Quoted(changed.Count == 0 ? new List<string> { "a qualifier" } : changed));
+        }
+        // Rewrites are meant to trim filler, so only a drastic length change is worth a note.
+        if (source.Length >= 40 && (ratio < 0.4 || ratio > 2))
+            warnings.Add(ratio < 1 ? "⚠ Check: much shorter than your text" : "⚠ Check: much longer than your text");
+
+        return warnings.Count == 0 ? new Verdict.Ok() : new Verdict.Warn(warnings);
+    }
+
+    private static string Quoted(IReadOnlyList<string> words) =>
+        string.Join(", ", words.Take(4).Select(w => "“" + w + "”")) + (words.Count > 4 ? "…" : "");
 }

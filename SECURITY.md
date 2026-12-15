@@ -9,7 +9,8 @@ Please report security problems privately. On GitHub, open this repository's **S
 - Text read or sent while typing in a password / secure field, or in an app on the rewrite deny list (password managers).
 - MBoard replacing or inserting text outside the selection or line it previewed.
 - Update integrity: a download or update that installs without matching its published SHA-256 checksum, bypasses Authenticode publisher checks when a cert pin is configured (`MBOARD_UPDATE_PUBLISHER_THUMBPRINT`), or a way to make MBoard run a different helper binary.
-- Local Translate model download that activates weights without matching the pinned size/SHA-256, or inserts a translation that changes protected numbers / reference codes / weekdays without the LocalEditCheck block.
+- Local Translate or AI Writing (Qwen) model download that activates weights without matching the pinned size/SHA-256, or inserts a rewrite/translation that changes protected numbers / reference codes / weekdays without the LocalEditCheck block.
+- Cloud Gemini Rewrite used when the user only invoked the local AI Writing path (`Ctrl+Alt+R`).
 - API keys exposed outside Windows Credential Manager (for example left in plaintext `ai-config.json`).
 
 ## What to include

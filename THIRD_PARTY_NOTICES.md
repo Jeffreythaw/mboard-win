@@ -19,9 +19,13 @@ MBoard for Windows is MIT licensed (see [LICENSE](LICENSE)). It includes the fol
 | Upstream MBoard translator core | Native EN↔MM inference | MIT | [tools/local-translation/upstream-mboard-license.txt](tools/local-translation/upstream-mboard-license.txt) |
 | [freococo/MyanmarTranslator-210M-Pro](https://huggingface.co/freococo/MyanmarTranslator-210M-Pro) (pinned `a548291…`) | On-demand ~424 MB model under `%LOCALAPPDATA%\MBoard\LocalModels\` | Apache 2.0 | Downloaded only from tray → Local Models; SHA-256 verified before use |
 
-## Not shipped on Windows (yet)
+## AI Writing (bundled helper + on-demand model)
 
-macOS MBoard also downloads or bundles AI Writing helpers (llama.cpp, Qwen GGUF). Those are **not** part of the Windows build today. Notices for them will be added when that feature ships.
+| Component | Use | License | Notice |
+|---|---|---|---|
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) v1.1.1 (`llama-completion`) | Offline rewrite helper `mboard-local-rewriter.exe` | MIT | [tools/local-rewrite/llama.cpp-LICENSE.txt](tools/local-rewrite/llama.cpp-LICENSE.txt); includes nlohmann/json (MIT, [nlohmann-json-LICENSE.txt](tools/local-rewrite/nlohmann-json-LICENSE.txt)) |
+| [Qwen3-4B-Instruct-2507 GGUF Q4_K_M](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) (Qwen3 © Alibaba Cloud, GGUF by Unsloth) | AI Writing panel (~2.5 GB) | Apache 2.0 | revision `a06e946bb6b655725eafa393f4a9745d460374c9`, SHA-256 `3605803b…e597`; downloaded only from tray → Local Models |
+| Ollama (user-installed) | Optional fallback engine on `127.0.0.1:11434` | Ollama’s own terms | Used only if already running with `qwen3:4b-instruct-2507-q4_K_M` |
 
 ## Network services (optional / on request)
 

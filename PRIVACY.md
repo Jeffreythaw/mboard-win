@@ -42,10 +42,20 @@ These features are off until you enter a key via tray → **Configure AI Key…*
 | Feature | What is sent | When |
 |---|---|---|
 | AI Smart Suggestions (✦) | The word prefix you are typing and the previous word | While typing, when enabled. Never text with digits, `@`, `:`, `/`, `\` or secret-looking tokens. |
-| AI Rewrite (`Ctrl+Alt+R`) | The selected text or paragraph, with digits, times and custom terms masked | Only when you press the command. Refused in secure fields, denied apps, or with `@` / URLs / paths / card numbers / secret-looking tokens. |
+| Cloud AI Rewrite (optional tray path) | The selected text or paragraph, with digits, times and custom terms masked | Only when you use *Cloud AI Rewrite* after configuring a key — **not** the default `Ctrl+Alt+R` path. Refused in secure fields, denied apps, or with `@` / URLs / paths / card numbers / secret-looking tokens. |
 | Auto Grammar | The sentence at the caret, masked the same way | After a pause in apps you allowed. Never while a word is still being typed or a non-grammar suggestion bar is open. |
 
 The provider's own terms apply to anything sent. On a free Gemini key, Google may use submitted text to improve its products, and reviewers may read it.
+
+## AI Writing panel (Ctrl+Alt+R)
+
+Improve / Adjust Tone / Reply run on this PC only. Engines, in order: bundled `Helpers\mboard-local-rewriter.exe` (llama.cpp) with a downloaded Qwen 4B GGUF, then a running Ollama on `127.0.0.1:11434`. No cloud provider is used on this path. Translate in the panel uses Local Translate (below).
+
+Download of Qwen 4B (~2.5 GB) starts only when you choose it in tray → **Local Models** or the panel’s “Download Qwen 4B” row:
+
+- Model file is fetched over HTTPS from Hugging Face (`unsloth/Qwen3-4B-Instruct-2507-GGUF`, pinned revision).
+- Size + SHA-256 are checked before use (fail closed on mismatch).
+- Stored under `%LOCALAPPDATA%\MBoard\LocalModels\qwen3-4b-instruct-2507-q4km\`.
 
 ## Local Translate (Ctrl+Alt+L)
 
@@ -56,8 +66,6 @@ Download starts only when you choose it in tray → **Local Models**:
 - Model files are fetched over HTTPS from Hugging Face (`freococo/MyanmarTranslator-210M-Pro`, pinned commit).
 - Each file is checked against a pinned size and SHA-256 before use (fail closed on mismatch).
 - Models are stored in `%LOCALAPPDATA%\MBoard\LocalModels\`. Remove them from **Local Models**, or delete that folder.
-
-The local AI Writing panel (Qwen / Ollama) is not shipped on Windows yet; when it is, it will stay on-device as on macOS.
 
 ## Files
 
@@ -78,6 +86,7 @@ Under `%LOCALAPPDATA%\MBoard\LocalModels\` (optional download):
 | Path | Contents |
 |---|---|
 | `myanmar-translator-210m-pro/` | SHA-verified MyanmarTranslator weights + tokenizer |
+| `qwen3-4b-instruct-2507-q4km/` | SHA-verified Qwen 4B GGUF for AI Writing |
 
 To remove everything:
 
