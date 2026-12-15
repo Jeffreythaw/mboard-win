@@ -610,6 +610,88 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     try { Directory.Delete(tmp, true); } catch { }
 }
 
+// Temporary English word in Myanmar mode (Mac mixedTyping / ⌥⇧Space → Alt+Shift+Space)
+{
+    var tmp = Path.Combine(Path.GetTempPath(), "mboard-tests-temp-en-" + Guid.NewGuid().ToString("N"));
+    var eng = new KeyboardEngine(File.Exists(dictPath) ? dictPath : null, tmp);
+    string doc = "", marked = "";
+    KeyEventResponse Hit(int vk, bool shift = false, bool ctrl = false, bool alt = false)
+    {
+        var r = eng.HandleRequest(new KeyEventRequest
+        {
+            VkCode = vk, Shift = shift, Ctrl = ctrl, Alt = alt, App = "notepad.exe",
+            Before = doc.Length > 64 ? doc[^64..] : doc, BeforeIsStart = doc.Length <= 64,
+        });
+        doc += r.CommitText ?? "";
+        marked = r.MarkedText ?? "";
+        // Pass-through Latin while EN mode or temporary English (ActiveLanguage stays "my" in temp mode).
+        if (!r.Handled && !ctrl && !alt && (r.ActiveLanguage == "en" || r.TemporaryEnglish))
+        {
+            if (vk >= 'A' && vk <= 'Z') doc += shift ? (char)vk : char.ToLowerInvariant((char)vk);
+            else if (vk == 0x20) doc += " ";
+        }
+        else if (!r.Handled && !ctrl && !alt && vk == 0x20) doc += " ";
+        return r;
+    }
+    void TypeLatin(string text)
+    {
+        foreach (char ch in text)
+        {
+            if (ch == ' ') Hit(0x20);
+            else Hit(char.ToUpperInvariant(ch), shift: char.IsUpper(ch));
+        }
+    }
+
+    Check("starts in Myanmar", eng.IsBurmese && !eng.IsTemporaryEnglish && eng.MixedTyping);
+
+    // Alt+Shift+Space enters temporary English without flipping MM→EN
+    var enter = Hit(0x20, shift: true, alt: true);
+    Check("Alt+Shift+Space enters temp EN", enter.Handled && enter.TemporaryEnglish && enter.ActiveLanguage == "my"
+        && eng.IsBurmese && eng.IsTemporaryEnglish && string.IsNullOrEmpty(enter.CommitText));
+
+    TypeLatin("API");
+    Check($"temp EN types Latin in MM -> '{doc}'", doc == "API" && eng.IsTemporaryEnglish && eng.IsBurmese);
+
+    // Space ends temporary English and stays in Myanmar
+    var spaceEnd = Hit(0x20);
+    Check("Space ends temp EN", !spaceEnd.TemporaryEnglish && !eng.IsTemporaryEnglish && eng.IsBurmese
+        && spaceEnd.ActiveLanguage == "my" && doc == "API ");
+
+    // Type Myanmar again after temp English
+    doc = ""; marked = "";
+    var (vkU, shU) = charToVk['u'];
+    Hit(vkU, shU);
+    Check($"Myanmar resumes after temp EN -> [{marked}]", marked == "က" && eng.IsBurmese && !eng.IsTemporaryEnglish);
+    Hit(0x1B); Hit(0x1B); // dismiss popup / clear composition
+    doc = ""; marked = "";
+
+    // Return ends temporary English
+    Hit(0x20, shift: true, alt: true);
+    TypeLatin("ok");
+    var retEnd = Hit(0x0D);
+    Check("Return ends temp EN", !retEnd.TemporaryEnglish && !eng.IsTemporaryEnglish && eng.IsBurmese && doc == "ok");
+
+    // Hotkey toggles off without typing Space; Shift+Space still full language toggle
+    doc = "";
+    Hit(0x20, shift: true, alt: true);
+    Check("temp EN on again", eng.IsTemporaryEnglish);
+    var cancel = Hit(0x20, shift: true, alt: true);
+    Check("Alt+Shift+Space cancels temp EN", cancel.Handled && !cancel.TemporaryEnglish && !eng.IsTemporaryEnglish && eng.IsBurmese);
+
+    var full = Hit(0x20, shift: true);
+    Check("Shift+Space still toggles to EN", full.Handled && full.ActiveLanguage == "en" && !eng.IsBurmese && !eng.IsTemporaryEnglish);
+    Hit(0x20, shift: true); // back to MM
+
+    // mixedTyping off: Alt+Shift+Space does not start temp English (chord is committed/passed through)
+    eng.MixedTyping = false;
+    Check("mixedTyping setting persists", !eng.MixedTyping && File.Exists(Path.Combine(tmp, "settings.json")));
+    var disabled = Hit(0x20, shift: true, alt: true);
+    Check("Alt+Shift+Space ignored when mixedTyping off", !eng.IsTemporaryEnglish && !disabled.TemporaryEnglish);
+    eng.MixedTyping = true;
+
+    try { Directory.Delete(tmp, true); } catch { }
+}
+
 if (fails > 0)
 {
     Console.Error.WriteLine($"{fails} test(s) failed.");

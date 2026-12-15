@@ -12,6 +12,8 @@ public sealed class MBoardSettings
     [JsonPropertyName("learningEnabled")] public bool LearningEnabled { get; set; } = true;
     /// <summary>Engineering / personal dictionary suggestions (Mac <c>engineeringDictionary</c>, default on).</summary>
     [JsonPropertyName("engineeringDictionary")] public bool EngineeringDictionary { get; set; } = true;
+    /// <summary>Temporary English word while in Myanmar mode via Alt+Shift+Space (Mac <c>mixedTyping</c>, default on).</summary>
+    [JsonPropertyName("mixedTyping")] public bool MixedTyping { get; set; } = true;
     [JsonPropertyName("checkForUpdates")] public bool CheckForUpdates { get; set; } = true;
     /// <summary>Non-browser apps the user allowed for AI Rewrite (browsers are asked once per session).</summary>
     [JsonPropertyName("rewriteConfirmedApps")] public List<string> RewriteConfirmedApps { get; set; } = new();
