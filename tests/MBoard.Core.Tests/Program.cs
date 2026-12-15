@@ -440,13 +440,47 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     Check("prompt wraps draft", RewritePrompt.Build("x</draft>y", "same-as-source").Contains("<draft>xy</draft>"));
 }
 
-// Auto Grammar helpers
+// Auto Grammar helpers (incl. Mac 0.7.4 trailing-word + addsContent gates)
 {
     var ex = AutoGrammar.ExtractLast("Hello there. i has a apple.");
     Check($"extract last sentence -> {ex?.Text}", ex?.Text == "i has a apple.");
     Check("extract needs terminator", AutoGrammar.ExtractLast("i has a apple") is null);
     var cur = AutoGrammar.ExtractCurrent("Done. please send me the file ");
     Check($"extract unfinished -> {cur?.Text}|{cur?.Trailing.Length}", cur is { Unfinished: true, Text: "please send me the file" } && cur.Trailing == " ");
+    var half = AutoGrammar.ExtractCurrent("Hello team. i has send the file yesterday");
+    Check("idle: half-typed last word left out",
+        half is { Text: "i has send the file", Unfinished: true, ExcludesTrailingWord: true } && half.Trailing == " yesterday");
+    var spaced = AutoGrammar.ExtractCurrent("i has send the file yesterday ");
+    Check("idle: trailing space kept out",
+        spaced is { Text: "i has send the file yesterday", Unfinished: true, ExcludesTrailingWord: false } && spaced.Trailing == " ");
+    var finished = AutoGrammar.ExtractCurrent("i has send the file yesterday. ");
+    Check("idle: finished + space",
+        finished is { Text: "i has send the file yesterday.", Unfinished: false } && finished.Trailing == " ");
+    Check("idle: too short unfinished", AutoGrammar.ExtractCurrent("ok sure") is null);
+    Check("idle: Myanmar half-typed word never sent", AutoGrammar.ExtractCurrent("မင်္ဂလာပါ ကျေး") is null);
+    Check("idle: single half-typed word never sent", AutoGrammar.ExtractCurrent("ကျေးဇူးတင်") is null);
+    var enHalf = AutoGrammar.ExtractCurrent("Please send the quo");
+    Check("idle: English half-typed word never sent",
+        enHalf is { Text: "Please send the", ExcludesTrailingWord: true });
+    var mmHalf = AutoGrammar.ExtractCurrent("ဖိုင်ပို့ပေးပါဦး မရောက်သေးဘူး ကျေး");
+    Check("idle: Myanmar text before the half word kept",
+        mmHalf is { Text: "ဖိုင်ပို့ပေးပါဦး မရောက်သေးဘူး", ExcludesTrailingWord: true });
+    Check("adds: completed Myanmar word rejected",
+        AutoGrammar.AddsContent("မင်္ဂလာပါ ကျေး", "မင်္ဂလာပါ ကျေးဇူးတင်ပါတယ်"));
+    Check("adds: completed English word rejected",
+        AutoGrammar.AddsContent("Please send the quo", "Please send the quotation"));
+    Check("adds: words appended rejected",
+        AutoGrammar.AddsContent("i has send the file", "I have sent the file to the client"));
+    Check("adds: invented content word rejected",
+        AutoGrammar.AddsContent("i like donut", "I like tasty donuts"));
+    Check("adds: grammar fix allowed",
+        !AutoGrammar.AddsContent("i has send the file yesterday.", "I sent the file yesterday."));
+    Check("adds: spelling + article allowed",
+        !AutoGrammar.AddsContent("i recieve a email", "I received an email"));
+    Check("adds: final period alone allowed",
+        !AutoGrammar.AddsContent("the file is ready", "The file is ready."));
+    Check("adds: Myanmar particle fix allowed",
+        !AutoGrammar.AddsContent("ဖိုင်ပို့ပေးပါဦး မရောက်သေးဘူး", "ဖိုင်ပို့ပေးပါဦး၊ မရောက်သေးပါဘူး"));
     Check("romanized burmese skip", AutoGrammar.LooksRomanizedBurmese("ma net pyan lar"));
     Check("english not romanized", !AutoGrammar.LooksRomanizedBurmese("please check the drawing"));
     var gm = RewriteMasking.Mask("pay 1,200 by 5pm");
@@ -606,6 +640,40 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     Check($"auto grammar applied after idle -> '{doc}'", applied);
     Key('Z', ctrl: true, alt: true);
     Check($"Ctrl+Alt+Z undoes grammar -> '{doc}'", doc == "i has a apple.");
+
+    // Open non-grammar suggestion bar must block Auto Grammar (0.7.4 isTyping gate).
+    while (pokes.TryDequeue(out _)) { }
+    doc = "";
+    Type("pleas");
+    Check("mid-word suggestions open before grammar gate", Shown().Count > 0);
+    string midDoc = doc;
+    bool midFired = false;
+    for (int w = 0; w < 40 && !midFired; w++)
+    {
+        Thread.Sleep(30);
+        while (pokes.TryDequeue(out var vk))
+        {
+            midFired = true;
+            Key(vk);
+        }
+    }
+    Check("auto grammar skips while suggestion bar open", !midFired && doc == midDoc);
+
+    // AI completion that adds words must be refused.
+    while (pokes.TryDequeue(out _)) { }
+    eng.GenerateOverride = (p, ct) => Task.FromResult<(string?, AISuggester.AIFailure)>(
+        ("{\"corrected\":\"I have sent the file to the client.\",\"changed\":true,\"source_lang\":\"en\"}", AISuggester.AIFailure.None));
+    doc = "";
+    Type("i has send the file.");
+    string refuseDoc = doc;
+    bool refusedApplied = false;
+    for (int w = 0; w < 80 && !refusedApplied; w++)
+    {
+        Thread.Sleep(30);
+        while (pokes.TryDequeue(out var vk)) Key(vk);
+        refusedApplied = doc != refuseDoc;
+    }
+    Check($"auto grammar refuses added words -> '{doc}'", !refusedApplied && doc == "i has send the file.");
 
     try { Directory.Delete(tmp, true); } catch { }
 }
