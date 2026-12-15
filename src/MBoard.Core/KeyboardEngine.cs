@@ -237,6 +237,10 @@ public sealed class KeyboardEngine
         _rewriteConfigPath = Path.Combine(_dataDir, "rewrite-config.json");
         _ai = ai ?? new AISuggester(_dataDir);
 
+        Directory.CreateDirectory(_dataDir);
+        PrivateFiles.RestrictPath(_dataDir, isDirectory: true);
+        PrivateFiles.LockDown(_dataDir);
+
         _settings = MBoardSettings.Load(_settingsPath);
         _suggestions.SetLearned(LearnedWords.Load(_learnedPath));
         _suggestions.SetBigrams(BigramStore.Load(_bigramPath));
@@ -399,6 +403,10 @@ public sealed class KeyboardEngine
             ClearCandidates();
             return new KeyEventResponse { Handled = false, MarkedText = "" };
         }
+
+        // Password / secure fields: never compose, suggest, learn, or call AI (Mac Secure Input).
+        if (req.SecureField)
+            return EnterSecureField();
 
         // Modifier keys alone must never touch the composition (pressing Shift used to commit it
         // and break stacking such as kinzi  i f F).
@@ -1247,6 +1255,26 @@ public sealed class KeyboardEngine
         return new KeyEventResponse { Handled = false, CommitText = pending, MarkedText = "" };
     }
 
+    /// <summary>
+    /// Drop all IME state and pass the key to the host. Matches Mac <c>IsSecureEventInputEnabled</c>:
+    /// no suggestions, learning, Rewrite, or Auto Grammar in password fields.
+    /// </summary>
+    private KeyEventResponse EnterSecureField()
+    {
+        _composition.Clear();
+        ResetWordState();
+        _oneWordEnglish = false;
+        _pendingClick = null;
+        _expansionUndo = null;
+        ForgetPrevious();
+        _undoSlot = null;
+        CancelRewriteLocked();
+        CancelGrammarLocked();
+        ClearCandidates();
+        _aiCts?.Cancel();
+        return new KeyEventResponse { Handled = false, MarkedText = "" };
+    }
+
     private void ShowCandidates(List<SuggestionItem> items, int? selected = null)
     {
         if (items.Count == 0)
@@ -1342,21 +1370,14 @@ public sealed class KeyboardEngine
         try
         {
             Directory.CreateDirectory(_dataDir);
-            WriteAtomic(_learnedPath, learned);
-            WriteAtomic(_bigramPath, bigrams);
+            PrivateFiles.Write(_learnedPath, learned);
+            PrivateFiles.Write(_bigramPath, bigrams);
         }
         catch (Exception ex) { Log($"save learned words failed: {ex.Message}"); }
     }
 
     /// <summary>Kept for the tray's Exit handler.</summary>
     public void SaveLearnedEnglishNow() => SaveLearnedNow();
-
-    private static void WriteAtomic(string path, string content)
-    {
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, content);
-        File.Move(tmp, path, overwrite: true);
-    }
 
     public void ClearLearned()
     {

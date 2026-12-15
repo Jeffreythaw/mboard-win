@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Forms;
 using Brushes = System.Drawing.Brushes;
 using Color = System.Drawing.Color;
+using MBoard.Core;
 
 namespace MBoard.Server;
 
@@ -103,11 +104,7 @@ public static class Program
         grammarItem.CheckedChanged += (_, _) => engine.AutoGrammarEnabled = grammarItem.Checked;
 
         var aiConfigItem = new ToolStripMenuItem("Configure AI Key…");
-        aiConfigItem.Click += (_, _) =>
-        {
-            _ = engine.AI.LoadConfig();
-            OpenFile(engine.AI.ConfigPath);
-        };
+        aiConfigItem.Click += (_, _) => ConfigureAiKeys(engine);
 
         var rewriteSettings = new ToolStripMenuItem("Rewrite / Grammar Settings…");
         rewriteSettings.Click += (_, _) => OpenFile(engine.RewriteConfigPath);
@@ -253,6 +250,73 @@ public static class Program
 
     [DllImport("user32.dll")]
     private static extern bool DestroyIcon(IntPtr handle);
+
+    /// <summary>
+    /// API keys go to Windows Credential Manager; ai-config.json keeps only provider/model settings.
+    /// </summary>
+    private static void ConfigureAiKeys(KeyboardEngine engine)
+    {
+        var cfg = engine.AI.LoadConfig();
+        var current = string.Join(Environment.NewLine, cfg.ResolveApiKeys());
+
+        using var form = new Form
+        {
+            Text = "MBoard — AI API keys",
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterScreen,
+            ClientSize = new System.Drawing.Size(440, 260),
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowInTaskbar = false,
+        };
+        var label = new Label
+        {
+            Left = 12,
+            Top = 12,
+            Width = 416,
+            Height = 48,
+            Text = "Keys are stored in Windows Credential Manager (not in ai-config.json). "
+                 + "Enter up to 3 Gemini (or OpenAI-compatible) keys, one per line. "
+                 + "Clear the box and save to remove stored keys.",
+        };
+        var box = new TextBox
+        {
+            Left = 12,
+            Top = 68,
+            Width = 416,
+            Height = 120,
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            AcceptsReturn = true,
+            Text = current,
+        };
+        var openCfg = new Button { Text = "Provider settings…", Left = 12, Top = 200, Width = 130 };
+        openCfg.Click += (_, _) => OpenFile(engine.AI.ConfigPath);
+        var ok = new Button { Text = "Save", Left = 260, Top = 200, Width = 80, DialogResult = DialogResult.OK };
+        var cancel = new Button { Text = "Cancel", Left = 348, Top = 200, Width = 80, DialogResult = DialogResult.Cancel };
+        form.Controls.AddRange(new Control[] { label, box, openCfg, ok, cancel });
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+        if (form.ShowDialog() != DialogResult.OK) return;
+
+        var keys = box.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(s => s.Length > 0).Take(3).ToList();
+        cfg.ApiKey = keys.Count > 0 ? keys[0] : "";
+        cfg.ApiKeys = keys.Count > 0 ? keys : new List<string> { "", "", "" };
+        if (keys.Count > 0) cfg.Enabled = true;
+        engine.AI.SaveConfig(cfg);
+        System.Windows.Forms.MessageBox.Show(
+            keys.Count == 0
+                ? "Stored API keys cleared. Provider settings remain in ai-config.json."
+                : $"{keys.Count} API key(s) saved to Windows Credential Manager.",
+            "MBoard", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    private static void OpenFile(string path)
+    {
+        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
+        catch (Exception ex) { PipeServer.Log($"open {Path.GetFileName(path)} failed: {ex.Message}"); }
+    }
 
     /// <summary>Draws a small "MM" / "EN" badge for the tray, like the M / E menu-bar icons on macOS.</summary>
     private static Icon ModeIcon(string label, Color background, bool busy)

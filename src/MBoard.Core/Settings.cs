@@ -44,7 +44,7 @@ public sealed class MBoardSettings
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, JsonSerializer.Serialize(this, Options), new UTF8Encoding(false));
+            PrivateFiles.Write(path, JsonSerializer.Serialize(this, Options), new UTF8Encoding(false));
         }
         catch { }
     }

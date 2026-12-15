@@ -46,6 +46,11 @@ public sealed class KeyEventRequest
     public string? Selection { get; set; }
     /// <summary>Host process executable name, lower case (e.g. "notepad.exe").</summary>
     public string App { get; set; } = "";
+    /// <summary>
+    /// True when the focused edit control is a password / secure field (TSF input scope or
+    /// HWND ES_PASSWORD / PasswordBox heuristics). Engine must not suggest, learn, or call AI.
+    /// </summary>
+    public bool SecureField { get; set; }
 }
 
 public sealed class KeyEventResponse

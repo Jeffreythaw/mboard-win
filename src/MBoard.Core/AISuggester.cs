@@ -106,7 +106,8 @@ public sealed class AIKeyRotator
 
 /// <summary>
 /// Privacy-guarded AI completion helper for Windows (%APPDATA%\MBoard\ai-config.json).
-/// Uses x-goog-api-key header auth and automatic multi-key quota rotation.
+/// API keys live in Windows Credential Manager (or a private fallback store); the JSON file
+/// keeps only non-secret provider settings. Uses x-goog-api-key header auth and multi-key rotation.
 /// Never sends strings containing digits, emails, or URLs.
 /// </summary>
 public sealed class AISuggester
@@ -114,19 +115,25 @@ public sealed class AISuggester
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(3) };
     private static readonly AIKeyRotator KeyRotator = new();
     public string ConfigPath { get; }
+    public IApiKeyStore KeyStore { get; }
+    public string DataDirectory { get; }
 
-    public AISuggester(string? dataDirectory = null)
+    public AISuggester(string? dataDirectory = null, IApiKeyStore? keyStore = null)
     {
-        var dir = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MBoard");
-        Directory.CreateDirectory(dir);
-        ConfigPath = Path.Combine(dir, "ai-config.json");
+        DataDirectory = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MBoard");
+        Directory.CreateDirectory(DataDirectory);
+        PrivateFiles.RestrictPath(DataDirectory, isDirectory: true);
+        ConfigPath = Path.Combine(DataDirectory, "ai-config.json");
+        KeyStore = keyStore ?? ApiKeyStore.CreateDefault(DataDirectory);
         EnsureDefaultConfig();
+        // Migrate any leftover plaintext keys on first construct.
+        _ = LoadConfig();
     }
 
     private void EnsureDefaultConfig()
     {
         if (File.Exists(ConfigPath)) return;
-        SaveConfig(new AIConfig());
+        WriteConfigFile(StripKeys(new AIConfig()));
     }
 
     public AIConfig LoadConfig()
@@ -136,30 +143,72 @@ public sealed class AISuggester
         {
             var json = File.ReadAllText(ConfigPath, Encoding.UTF8);
             var cfg = JsonSerializer.Deserialize<AIConfig>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new AIConfig();
-            bool dirty = false;
-            if (!cfg.Enabled && cfg.HasApiKey)
-            {
-                cfg.Enabled = true;
-                dirty = true;
-            }
+            bool dirty = MigratePlaintextKeys(cfg);
             if (cfg.Provider.Equals("gemini", StringComparison.OrdinalIgnoreCase) && AIKeyPool.IsRetiredGeminiModel(cfg.Model))
             {
                 cfg.Model = AIConfig.DefaultGeminiModel;
                 dirty = true;
             }
-            if (dirty) SaveConfig(cfg);
+            ApplyStoreKeys(cfg);
+            if (!cfg.Enabled && cfg.HasApiKey)
+            {
+                cfg.Enabled = true;
+                dirty = true;
+            }
+            if (dirty) WriteConfigFile(StripKeys(cfg));
             return cfg;
         }
         catch
         {
-            return new AIConfig();
+            var empty = new AIConfig();
+            ApplyStoreKeys(empty);
+            return empty;
         }
+    }
+
+    /// <summary>Move keys from ai-config.json into <see cref="KeyStore"/> and clear them from the file model.</summary>
+    private bool MigratePlaintextKeys(AIConfig cfg)
+    {
+        var fileKeys = AIKeyPool.ResolveKeys(cfg.ApiKey, cfg.ApiKeys);
+        if (fileKeys.Count == 0) return false;
+        var merged = new List<string>(KeyStore.ReadKeys());
+        foreach (var k in fileKeys)
+            if (!merged.Contains(k, StringComparer.Ordinal)) merged.Add(k);
+        KeyStore.WriteKeys(merged);
+        cfg.ApiKey = "";
+        cfg.ApiKeys = new() { "", "", "" };
+        return true;
+    }
+
+    private void ApplyStoreKeys(AIConfig cfg)
+    {
+        var keys = KeyStore.ReadKeys();
+        cfg.ApiKey = keys.Count > 0 ? keys[0] : "";
+        cfg.ApiKeys = keys.Count > 0 ? keys.ToList() : new() { "", "", "" };
+    }
+
+    private static AIConfig StripKeys(AIConfig cfg) => new()
+    {
+        Enabled = cfg.Enabled,
+        Provider = cfg.Provider,
+        Model = cfg.Model,
+        BaseURL = cfg.BaseURL,
+        ApiKey = "",
+        ApiKeys = new() { "", "", "" },
+    };
+
+    private void WriteConfigFile(AIConfig cfgWithoutKeys)
+    {
+        var json = JsonSerializer.Serialize(cfgWithoutKeys, new JsonSerializerOptions { WriteIndented = true });
+        PrivateFiles.Write(ConfigPath, json);
+        _cached = null;
     }
 
     private AIConfig? _cached;
     private DateTime _cachedStamp;
+    private string _cachedKeyFingerprint = "";
 
-    /// <summary>Config re-read only when ai-config.json changes on disk (cheap enough to call per keystroke).</summary>
+    /// <summary>Config re-read when ai-config.json or the key store changes.</summary>
     public AIConfig CurrentConfig
     {
         get
@@ -167,10 +216,12 @@ public sealed class AISuggester
             try
             {
                 var stamp = File.Exists(ConfigPath) ? File.GetLastWriteTimeUtc(ConfigPath) : DateTime.MinValue;
-                if (_cached is null || stamp != _cachedStamp)
+                var fp = KeyFingerprint(KeyStore.ReadKeys());
+                if (_cached is null || stamp != _cachedStamp || fp != _cachedKeyFingerprint)
                 {
                     _cached = LoadConfig();
                     _cachedStamp = File.Exists(ConfigPath) ? File.GetLastWriteTimeUtc(ConfigPath) : DateTime.MinValue;
+                    _cachedKeyFingerprint = KeyFingerprint(_cached.ResolveApiKeys());
                 }
                 return _cached;
             }
@@ -181,6 +232,9 @@ public sealed class AISuggester
         }
     }
 
+    private static string KeyFingerprint(IReadOnlyList<string> keys) =>
+        string.Join('\u001f', keys);
+
     public bool IsEnabled
     {
         get
@@ -190,10 +244,26 @@ public sealed class AISuggester
         }
     }
 
+    /// <summary>Persists non-secret settings to ai-config.json and API keys to <see cref="KeyStore"/>.</summary>
     public void SaveConfig(AIConfig cfg)
     {
-        var json = JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(ConfigPath, json, Encoding.UTF8);
+        var keys = cfg.ResolveApiKeys();
+        if (keys.Count == 0) KeyStore.Clear();
+        else KeyStore.WriteKeys(keys);
+        WriteConfigFile(StripKeys(cfg));
+    }
+
+    /// <summary>True when <see cref="ConfigPath"/> still contains a non-empty apiKey / apiKeys entry (pre-migration).</summary>
+    public bool ConfigFileContainsPlaintextKeys()
+    {
+        try
+        {
+            if (!File.Exists(ConfigPath)) return false;
+            var json = File.ReadAllText(ConfigPath, Encoding.UTF8);
+            var cfg = JsonSerializer.Deserialize<AIConfig>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            return cfg is not null && AIKeyPool.ResolveKeys(cfg.ApiKey, cfg.ApiKeys).Count > 0;
+        }
+        catch { return false; }
     }
 
     public static bool IsSafePrefix(string text)
@@ -212,7 +282,7 @@ public sealed class AISuggester
     public static string FailureMessage(AIFailure f) => f switch
     {
         AIFailure.MissingKey => "AI key missing — tray menu → Configure AI Key…",
-        AIFailure.KeyRejected => "AI key rejected — check ai-config.json",
+        AIFailure.KeyRejected => "AI key rejected — tray menu → Configure AI Key…",
         AIFailure.Quota => "AI quota reached — try again later",
         AIFailure.Network => "AI unreachable — check the network",
         AIFailure.BadResponse => "AI reply unusable — try again",
