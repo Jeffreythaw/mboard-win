@@ -10,6 +10,8 @@ public sealed class MBoardSettings
     [JsonPropertyName("suggestionsEnabled")] public bool SuggestionsEnabled { get; set; } = true;
     [JsonPropertyName("autoTextReplacement")] public bool AutoTextReplacement { get; set; } = true;
     [JsonPropertyName("learningEnabled")] public bool LearningEnabled { get; set; } = true;
+    /// <summary>Engineering / personal dictionary suggestions (Mac <c>engineeringDictionary</c>, default on).</summary>
+    [JsonPropertyName("engineeringDictionary")] public bool EngineeringDictionary { get; set; } = true;
     [JsonPropertyName("checkForUpdates")] public bool CheckForUpdates { get; set; } = true;
     /// <summary>Non-browser apps the user allowed for AI Rewrite (browsers are asked once per session).</summary>
     [JsonPropertyName("rewriteConfirmedApps")] public List<string> RewriteConfirmedApps { get; set; } = new();

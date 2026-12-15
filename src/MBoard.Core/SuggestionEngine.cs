@@ -5,13 +5,16 @@ namespace MBoard.Core;
 /// <summary>
 /// Offline Burmese + English suggestion engine (port of mboard-mac SmartSuggester + Completions):
 /// learned words (decay + context) → personal bigrams → conversational allowlist → BurmeseWords.txt;
-/// English learned → bigrams → typo / contraction / joined-phrase fixes → work + everyday vocabulary;
+/// English: exact shortcuts → learned → engineering glossary → bigrams / typos / work + everyday vocabulary;
 /// next-word: bigrams → trigrams → built-in phrase continuations.
 /// Not thread-safe: <see cref="KeyboardEngine"/> calls it under its lock.
 /// </summary>
 public sealed class SuggestionEngine
 {
     private readonly List<string> _burmeseDict = new();
+    private List<(string Trigger, string Value)> _glossary = new();
+    private List<(string Trigger, string Value)> _shortcuts = new();
+    private bool _engineeringEnabled = true;
 
     public LearnedWords Learned { get; private set; } = new();
     public BigramStore Bigrams { get; private set; } = new();
@@ -47,6 +50,20 @@ public sealed class SuggestionEngine
 
     public void SetLearned(LearnedWords learned) => Learned = learned;
     public void SetBigrams(BigramStore bigrams) => Bigrams = bigrams;
+
+    /// <summary>
+    /// Install user shortcuts + engineering glossary (Mac <c>TypingOptions.shortcuts</c> /
+    /// <c>TypingOptions.glossary</c>). When <paramref name="engineeringEnabled"/> is false the glossary is ignored.
+    /// </summary>
+    public void SetTypingOptions(
+        IEnumerable<(string Trigger, string Value)>? glossary,
+        IEnumerable<(string Trigger, string Value)>? shortcuts,
+        bool engineeringEnabled = true)
+    {
+        _glossary = glossary?.ToList() ?? new List<(string, string)>();
+        _shortcuts = shortcuts?.ToList() ?? new List<(string, string)>();
+        _engineeringEnabled = engineeringEnabled;
+    }
 
     public bool DictionaryContains(string word)
     {
@@ -208,6 +225,44 @@ public sealed class SuggestionEngine
 
         if (secondary is SuggestionItem s && results.Count < limit && seen.Add(s.Title.ToLowerInvariant()))
             results.Add(s);
+
+        // 5. Mac SmartSuggester: exact shortcuts lead; learned keep priority over glossary;
+        //    glossary terms that only re-case an already-offered title are skipped.
+        if (canReplace && (_shortcuts.Count > 0 || (_engineeringEnabled && _glossary.Count > 0)))
+        {
+            var shortcuts = TypingOptions.Lookup(word, _shortcuts, exact: true);
+            var terms = _engineeringEnabled
+                ? TypingOptions.Lookup(word, _glossary, exact: false)
+                : new List<string>();
+            var offered = new HashSet<string>(results.Select(r => r.Title.ToLowerInvariant()), StringComparer.Ordinal);
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            var lead = new List<SuggestionItem>();
+            var glossary = new List<SuggestionItem>();
+            foreach (var value in shortcuts)
+            {
+                var key = value.ToLowerInvariant();
+                if (!used.Add(key)) continue;
+                lead.Add(TypingOptions.ExpansionItem(word, value, isShortcut: true));
+            }
+            foreach (var value in terms)
+            {
+                var key = value.ToLowerInvariant();
+                if (offered.Contains(key) || !used.Add(key)) continue;
+                glossary.Add(TypingOptions.ExpansionItem(word, value, isShortcut: false));
+            }
+            var rest = results.Where(r => !used.Contains(r.Title.ToLowerInvariant())).ToList();
+            var learnedSet = new HashSet<string>(ranking.Words.Select(Completions.Key), StringComparer.Ordinal);
+            int learnedLeadCount = 0;
+            while (learnedLeadCount < rest.Count && learnedSet.Contains(Completions.Key(rest[learnedLeadCount].Title)))
+                learnedLeadCount++;
+            results = lead
+                .Concat(rest.Take(learnedLeadCount))
+                .Concat(glossary)
+                .Concat(rest.Skip(learnedLeadCount))
+                .Take(limit)
+                .ToList();
+        }
+
         return results;
     }
 
