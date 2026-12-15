@@ -361,6 +361,9 @@ public static class Program
         var dataItem = new ToolStripMenuItem("Open MBoard Data Folder");
         dataItem.Click += (_, _) => OpenFile(engine.DataDirectory);
 
+        var diagnosticsItem = new ToolStripMenuItem("Diagnostics…");
+        diagnosticsItem.Click += (_, _) => ShowDiagnostics(engine);
+
         string? updateUrl = null;
         UpdateChecker.Result? pendingUpdate = null;
         bool updateInstallBusy = false;
@@ -501,6 +504,7 @@ public static class Program
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(clearItem);
         menu.Items.Add(dataItem);
+        menu.Items.Add(diagnosticsItem);
         menu.Items.Add(updateItem);
         menu.Items.Add(autoUpdateItem);
         menu.Items.Add(aboutItem);
@@ -511,6 +515,7 @@ public static class Program
             // rewrite-config.json may have been edited by hand.
             grammarItem.Checked = engine.AutoGrammarEnabled;
             aiWritingItem.Checked = engine.RewriteEnabled;
+            aboutItem.Text = $"MBoard {UpdateChecker.CurrentVersionText} for Windows";
             RebuildLocalModelsMenu();
         };
         tray.ContextMenuStrip = menu;
@@ -635,6 +640,34 @@ public static class Program
     {
         try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
         catch (Exception ex) { PipeServer.Log($"open {Path.GetFileName(path)} failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Tray Settings stand-in for macOS Settings → Diagnostics: marketing version + safe paths only.
+    /// Never includes typed text, API keys, or document contents.
+    /// </summary>
+    private static void ShowDiagnostics(KeyboardEngine engine)
+    {
+        var logPath = Path.Combine(engine.DataDirectory, "server.log");
+        var body =
+            $"MBoard for Windows {UpdateChecker.CurrentVersionText}\n\n"
+            + $"Data folder:\n{engine.DataDirectory}\n\n"
+            + $"Diagnostics log:\n{logPath}\n\n"
+            + "The log never records keystrokes, document text, or API keys.\n\n"
+            + "Open the diagnostics log now?";
+        var answer = System.Windows.Forms.MessageBox.Show(
+            body,
+            "MBoard — Diagnostics",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Information);
+        if (answer != DialogResult.Yes) return;
+        Directory.CreateDirectory(engine.DataDirectory);
+        if (!File.Exists(logPath))
+        {
+            try { File.WriteAllText(logPath, $"# MBoard {UpdateChecker.CurrentVersionText} diagnostics log\n"); }
+            catch (Exception ex) { PipeServer.Log($"create server.log failed: {ex.Message}"); }
+        }
+        OpenFile(logPath);
     }
 
     /// <summary>Draws a small "MM" / "EN" badge for the tray, like the M / E menu-bar icons on macOS.</summary>

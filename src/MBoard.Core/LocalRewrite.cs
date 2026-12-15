@@ -325,7 +325,7 @@ public static class LocalRewrite
             {
                 Timeout = TimeSpan.FromHours(4),
             };
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("MBoard-Windows-LocalRewrite/0.6");
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("MBoard-Windows-LocalRewrite/0.7");
 
             var url = ModelBaseUrl + ModelName;
             if (!IsAllowedModelUrl(url)) throw new LocalRewriteException("Invalid model URL");

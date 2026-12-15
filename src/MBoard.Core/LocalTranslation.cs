@@ -137,7 +137,7 @@ public static class LocalTranslation
             {
                 Timeout = TimeSpan.FromMinutes(10),
             };
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("MBoard-Windows-LocalTranslate/0.6");
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("MBoard-Windows-LocalTranslate/0.7");
 
             foreach (var (name, size, sha) in ModelFiles)
             {

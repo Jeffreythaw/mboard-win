@@ -1,0 +1,9 @@
+# Changelog
+
+## 0.7.0
+
+First Windows **0.7.x** marketing line (parity hygiene after the typed-quality / trust / offline-AI stack).
+
+- Visible version **0.7.0** kept in sync across `MBoard.Server.csproj`, `MBoardTSF.rc`, `installer/MBoardSetup.iss`, CI defaults, tray about line, and tray **Diagnostics…**.
+- Parity features already on the stack tip (myWord ranking, shortcuts/engineering, temporary English, popup placement, Auto Grammar 0.7.4 gates, privacy hardening, signed updater SHA, Local Translate, AI Writing panel) ship under this version string.
+- No Zawgyi→Unicode convert UI (out of scope). Existing settings are preserved.

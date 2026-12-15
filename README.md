@@ -7,7 +7,9 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 - **`src/MBoard.Server/` (C# .NET 8 Windows WPF/Tray Host)**: Named Pipe server (`\\.\pipe\MBoardWinEngine`), System Tray (`MM`/`EN`, `Shift+Space` toggle), and host for candidate popup & AI suggestions.
 - **`tests/MBoard.Core.Tests/`**: Pyidaungsu MM typing tests (ported from `mboard-mac`), Burmese/English suggestion tests, AI key rotation tests and `KeyboardEngine` tests that simulate a TSF host (Shift handling, Tab/Esc/click, EN mode).
 
-## What's new in 0.6.0 — macOS feature parity
+## What's new in 0.7.0 — macOS 0.7.x parity line
+
+Marketing version **0.7.0** (first Windows 0.7 line). Tray about line, **Diagnostics…**, csproj, TSF `.rc`, and installer `AppVersion` stay in sync.
 
 - **Learns your words** (Burmese + English): picks and typed words with a 30-day half-life and preceding-word context (`learned-words.json`), personal next-word pairs (`learned-bigrams.json`). Tray → *Learn My Words* / *Clear Learned Words…*.
 - **Smarter suggestions** (ported from mboard-mac): conversational Burmese list with speech-ending ranking, updated `BurmeseWords.txt`, **myWord corpus frequency ranking** (`BurmeseWordFreq.txt`) so everyday words lead dictionary matches, Burmese/English trigram + next-word phrase maps, ranked work/engineering vocabulary.
@@ -16,12 +18,18 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 - **Text replacements**: `%APPDATA%\MBoard\text-replacements.txt` (`shortcut<TAB>replacement`). Space expands, Backspace right after undoes.
 - **Text shortcuts + engineering dictionary** (Mac parity): `%APPDATA%\MBoard\text-shortcuts.txt` and `engineering-dictionary.txt` (`trigger=expansion`). Exact shortcuts lead the suggestion popup; then learned words; then glossary (e.g. `chw` → CHWP / CHWS / CHWR). Tray toggles *Engineering Dictionary* and opens the files for edit. Shortcuts are never auto-expanded (use text replacements for Space expand).
 - **Temporary English word** (Mac `mixedTyping` / ⌥⇧Space): while in Myanmar (`MM`), **`Alt+Shift+Space`** starts one English term without leaving MM; **Space** or **Return** (or Escape) ends it and returns to Myanmar typing. **`Shift+Space`** still toggles full MM ↔ EN. Tray → *Temporary English in Myanmar*. Note: Windows may use **Alt+Shift** alone for the system language switch; MBoard only consumes **Alt+Shift+Space** when its TIP is active. If that chord conflicts on your PC, turn off the legacy Alt+Shift language hotkey under Windows Settings → Time & language → Typing → Advanced keyboard settings → Input language hot keys.
+- **Horizontal suggestion bar** + caret placement fallbacks (Excel / Chrome / Electron); never cover the line being typed.
 - **AI Writing panel** (offline-first) — `Ctrl+Alt+R` opens Improve / Translate / Adjust Tone / Reply near the caret. Engines: bundled `Helpers\mboard-local-rewriter.exe` (llama.cpp) + downloaded Qwen 4B GGUF (~2.5 GB, SHA-checked) → Ollama if running → tray **Local Models** / “Set up Local Rewrite”. `LocalEditCheck` blocks results that change numbers, times, codes or weekdays (and warns on added words). **Cloud Gemini Rewrite** stays optional under tray → *Cloud AI Rewrite (Gemini)…* + Configure AI Key (not the default hotkey path). `Ctrl+Alt+Z` undoes the last insert.
 - **Local Translate** (offline EN↔MM) — `Ctrl+Alt+L` after selecting text (also available as the Translate tab in AI Writing). Tray → **Local Models** downloads the ~424 MB MyanmarTranslator-210M-Pro (SHA-256 checked) into `%LOCALAPPDATA%\MBoard\LocalModels\`. Uses bundled `Helpers\mboard-local-translator.exe`; never calls cloud AI. Fact guards refuse inserts that change numbers, codes or weekdays.
-- **✦ Auto Grammar** (opt-in, tray): after a 2 s pause the current sentence is corrected in place (`Ctrl+Alt+Z` undoes) or offered as a row (`"autoGrammarApply": "suggest"` in `rewrite-config.json`). Rate-limited to 6/min.
-- **AI suggestions in English mode** too (same debounce as Burmese).
+- **✦ Auto Grammar** (opt-in, tray): after a 2 s pause the current sentence is corrected in place (`Ctrl+Alt+Z` undoes) or offered as a row (`"autoGrammarApply": "suggest"` in `rewrite-config.json`). Mid-word / open-bar / last-token / added-words gates (Mac 0.7.4). Rate-limited to 6/min.
+- **Privacy / trust**: password-field disable, ACL lockdown for learned/config, API keys in Credential Manager, SHA-verified updater, `SECURITY.md` / `PRIVACY.md` / `THIRD_PARTY_NOTICES.md`.
+- **Diagnostics…** (tray): shows marketing version + data/log paths (no keystrokes or secrets).
 - Tray: toggles for all of the above, ✦ activity badge, *Check for Updates* (GitHub Releases).
 - Every document change made on your behalf is **re-verified by the DLL** against the live text right before it happens; if the text changed, nothing is inserted.
+
+## What's new in 0.6.0
+
+Earlier Windows baseline before the 0.7.x parity line (learning, suggestions, arithmetic, text replacements, cloud Rewrite / Auto Grammar foundations). See git history / prior releases for detail.
 
 ## What's new in 0.5.0
 
@@ -46,7 +54,7 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 
 ## Download & Install (Windows 10/11 x64)
 
-1. Download **`MBoard-Setup-v0.6.0-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
+1. Download **`MBoard-Setup-v0.7.0-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
 2. Double-click the installer (self-contained — no separate .NET Desktop Runtime install required). Setup automatically:
    - installs `MBoard.Server.exe`, `MBoardTSF.dll`, and the `Masterpiece Yay Chan Zin` Burmese font,
    - registers `MBoardTSF.dll` with Windows Text Services Framework (`regsvr32`),
