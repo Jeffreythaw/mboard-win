@@ -33,7 +33,7 @@ bool IsPasswordHwnd(HWND hwnd) {
 bool InputScopeIsPassword(ITfContext* pic, TfEditCookie ec) {
     if (!pic) return false;
     ITfReadOnlyProperty* prop = nullptr;
-    if (FAILED(pic->GetAppProperty(GUID_PROP_INPUTSCOPE, &prop)) || !prop) return false;
+    if (FAILED(pic->GetAppProperty(MBOARD_PROP_INPUTSCOPE, &prop)) || !prop) return false;
     bool secure = false;
     TF_SELECTION sel = {};
     ULONG fetched = 0;
