@@ -28,6 +28,8 @@ public readonly record struct SuggestionItem(string Title, string Suffix, bool L
     public string? Label { get; init; }
     /// <summary>For Action rows: confirm-app / dismiss / configure …</summary>
     public string? ActionId { get; init; }
+    /// <summary>User text-shortcut row (Mac <c>Completion.isShortcut</c>) — accepted without learning.</summary>
+    public bool IsShortcut { get; init; }
 
     public bool IsInsertable => Kind != CandidateKind.Action;
 

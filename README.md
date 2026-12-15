@@ -14,6 +14,7 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 - **English fixes**: common typos (`teh` → `the`), missing apostrophes (`dont` → `don't`), joined words (`seeyou` → `see you`) — shown as rows that replace the word (Tab).
 - **Arithmetic**: type `12+7=` (or `၁၂+၇=`) → Tab appends `19`, or pick the second row to replace the expression.
 - **Text replacements**: `%APPDATA%\MBoard\text-replacements.txt` (`shortcut<TAB>replacement`). Space expands, Backspace right after undoes.
+- **Text shortcuts + engineering dictionary** (Mac parity): `%APPDATA%\MBoard\text-shortcuts.txt` and `engineering-dictionary.txt` (`trigger=expansion`). Exact shortcuts lead the suggestion popup; then learned words; then glossary (e.g. `chw` → CHWP / CHWS / CHWR). Tray toggles *Engineering Dictionary* and opens the files for edit. Shortcuts are never auto-expanded (use text replacements for Space expand).
 - **✦ AI Rewrite** — `Ctrl+Alt+R` on the current paragraph (or the selection) → Friendly / Professional / Brief; `Ctrl+Alt+Z` undoes. Privacy guards from mboard-mac: @/URL/path/secret refusal, digits + times masked before sending, password-manager apps denied, confirm per app (browsers once per session).
 - **✦ Auto Grammar** (opt-in, tray): after a 2 s pause the current sentence is corrected in place (`Ctrl+Alt+Z` undoes) or offered as a row (`"autoGrammarApply": "suggest"` in `rewrite-config.json`). Rate-limited to 6/min.
 - **AI suggestions in English mode** too (same debounce as Burmese).

@@ -79,6 +79,15 @@ public static class Program
         var editReplacements = new ToolStripMenuItem("Edit Text Replacements…");
         editReplacements.Click += (_, _) => OpenFile(engine.TextReplacementsPath);
 
+        var engineeringItem = new ToolStripMenuItem("Engineering Dictionary") { Checked = engine.EngineeringDictionary, CheckOnClick = true };
+        engineeringItem.CheckedChanged += (_, _) => engine.EngineeringDictionary = engineeringItem.Checked;
+
+        var editDictionary = new ToolStripMenuItem("Edit Engineering Dictionary…");
+        editDictionary.Click += (_, _) => OpenFile(engine.EngineeringDictionaryPath);
+
+        var editShortcuts = new ToolStripMenuItem("Edit Text Shortcuts…");
+        editShortcuts.Click += (_, _) => OpenFile(engine.TextShortcutsPath);
+
         var rewriteItem = new ToolStripMenuItem("✦ AI Rewrite (Ctrl+Alt+R)") { Checked = engine.RewriteEnabled, CheckOnClick = true };
         rewriteItem.CheckedChanged += (_, _) => engine.RewriteEnabled = rewriteItem.Checked;
 
@@ -156,6 +165,9 @@ public static class Program
         menu.Items.Add(learnItem);
         menu.Items.Add(replaceItem);
         menu.Items.Add(editReplacements);
+        menu.Items.Add(engineeringItem);
+        menu.Items.Add(editDictionary);
+        menu.Items.Add(editShortcuts);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(rewriteItem);
         menu.Items.Add(grammarItem);

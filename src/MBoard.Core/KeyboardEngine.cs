@@ -34,11 +34,15 @@ public sealed class KeyboardEngine
     private readonly string _learnedPath;
     private readonly string _bigramPath;
     private readonly string _replacementsPath;
+    private readonly string _dictionaryPath;
+    private readonly string _shortcutsPath;
     private readonly string _rewriteConfigPath;
 
     private MBoardSettings _settings;
     private TextReplacements _replacements = new();
     private DateTime _replacementsStamp;
+    private DateTime _dictionaryStamp;
+    private DateTime _shortcutsStamp;
     private RewriteConfig _rewriteConfig = new();
     private DateTime _rewriteConfigStamp;
 
@@ -104,6 +108,20 @@ public sealed class KeyboardEngine
         set { lock (_gate) { _settings.LearningEnabled = value; SaveSettingsLocked(); } }
     }
 
+    public bool EngineeringDictionary
+    {
+        get { lock (_gate) return _settings.EngineeringDictionary; }
+        set
+        {
+            lock (_gate)
+            {
+                _settings.EngineeringDictionary = value;
+                SaveSettingsLocked();
+                ReloadTypingOptionsIfChanged(force: true);
+            }
+        }
+    }
+
     public bool AutoGrammarEnabled
     {
         get { lock (_gate) return RewriteCfg.AutoGrammarEnabled; }
@@ -141,6 +159,8 @@ public sealed class KeyboardEngine
     public AISuggester AI => _ai;
     public string DataDirectory => _dataDir;
     public string TextReplacementsPath => _replacementsPath;
+    public string EngineeringDictionaryPath => _dictionaryPath;
+    public string TextShortcutsPath => _shortcutsPath;
     public string RewriteConfigPath => _rewriteConfigPath;
 
     /// <summary>Raised (outside the lock is NOT guaranteed) — handlers must marshal with BeginInvoke, never block.</summary>
@@ -178,6 +198,8 @@ public sealed class KeyboardEngine
         _learnedPath = Path.Combine(_dataDir, "learned-words.json");
         _bigramPath = Path.Combine(_dataDir, "learned-bigrams.json");
         _replacementsPath = Path.Combine(_dataDir, "text-replacements.txt");
+        _dictionaryPath = Path.Combine(_dataDir, "engineering-dictionary.txt");
+        _shortcutsPath = Path.Combine(_dataDir, "text-shortcuts.txt");
         _rewriteConfigPath = Path.Combine(_dataDir, "rewrite-config.json");
         _ai = ai ?? new AISuggester(_dataDir);
 
@@ -186,6 +208,7 @@ public sealed class KeyboardEngine
         _suggestions.SetBigrams(BigramStore.Load(_bigramPath));
         MigrateLegacyLearnedEnglish();
         ReloadReplacementsIfChanged();
+        ReloadTypingOptionsIfChanged(force: true);
         _ = RewriteCfg;
     }
 
@@ -218,6 +241,29 @@ public sealed class KeyboardEngine
                 _replacements = TextReplacements.Load(_replacementsPath);
                 _replacementsStamp = File.Exists(_replacementsPath) ? File.GetLastWriteTimeUtc(_replacementsPath) : default;
             }
+        }
+        catch { }
+    }
+
+    private void ReloadTypingOptionsIfChanged(bool force = false)
+    {
+        try
+        {
+            var dictStamp = File.Exists(_dictionaryPath) ? File.GetLastWriteTimeUtc(_dictionaryPath) : default;
+            var shortStamp = File.Exists(_shortcutsPath) ? File.GetLastWriteTimeUtc(_shortcutsPath) : default;
+            if (!force && dictStamp == _dictionaryStamp && shortStamp == _shortcutsStamp) return;
+
+            var glossary = TypingOptions.LoadEntries(
+                _dictionaryPath,
+                seedBody: TypingOptions.DefaultEngineering,
+                header: TypingOptions.DictionaryFileHeader);
+            var shortcuts = TypingOptions.LoadEntries(
+                _shortcutsPath,
+                seedBody: "",
+                header: TypingOptions.ShortcutsFileHeader);
+            _suggestions.SetTypingOptions(glossary, shortcuts, _settings.EngineeringDictionary);
+            _dictionaryStamp = File.Exists(_dictionaryPath) ? File.GetLastWriteTimeUtc(_dictionaryPath) : default;
+            _shortcutsStamp = File.Exists(_shortcutsPath) ? File.GetLastWriteTimeUtc(_shortcutsPath) : default;
         }
         catch { }
     }
@@ -514,6 +560,7 @@ public sealed class KeyboardEngine
             ClearCandidates();
             return;
         }
+        ReloadTypingOptionsIfChanged();
         var rows = new List<SuggestionItem>();
         if (contextBefore is not null) rows.AddRange(ReplacementRows(contextBefore));
         if (_englishWord.Length >= 2 || (_englishWord.Length == 1 && rows.Count > 0))
@@ -719,7 +766,8 @@ public sealed class KeyboardEngine
 
         if (chosen.Kind == CandidateKind.Replace && chosen.Replace is string input)
         {
-            if (!_isBurmese && LooksLikeWord(chosen.Title) && _settings.LearningEnabled)
+            // Mac shortcuts: accept without learning / previous-word context.
+            if (!chosen.IsShortcut && !_isBurmese && LooksLikeWord(chosen.Title) && _settings.LearningEnabled)
             {
                 _suggestions.RecordWord(chosen.Title, isBurmese: false, _previousWord, typed: false);
                 MarkDirty();
@@ -735,6 +783,10 @@ public sealed class KeyboardEngine
         }
 
         var commit = pending + chosen.Suffix;
+        if (chosen.IsShortcut)
+        {
+            return new KeyEventResponse { Handled = true, CommitText = commit, MarkedText = "" };
+        }
         if (_settings.LearningEnabled)
         {
             _suggestions.RecordBigram(_previousWord, chosen.Title);

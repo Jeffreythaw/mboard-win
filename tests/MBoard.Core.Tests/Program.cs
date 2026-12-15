@@ -159,6 +159,56 @@ var enSug = engine.SuggestEnglish("quo").Select(x => x.Title).ToList();
 if (!enSug.Contains("quotation")) { Console.WriteLine("FAIL en quo"); fails++; }
 else Console.WriteLine($"PASS en quo -> [{string.Join(", ", enSug)}]");
 
+// Text shortcuts + engineering glossary (Mac TypingOptions / SmartSuggester order)
+{
+    void CheckOpt(string name, bool cond, string detail = "")
+    {
+        if (!cond) { Console.WriteLine($"FAIL {name}{(detail.Length > 0 ? ": " + detail : "")}"); fails++; }
+        else Console.WriteLine($"PASS {name}");
+    }
+    var glossary = TypingOptions.Entries(TypingOptions.DefaultEngineering);
+    CheckOpt("CHW choices",
+        TypingOptions.Lookup("ChW", glossary, exact: false).SequenceEqual(new[] { "CHWP", "CHWS", "CHWR" }),
+        string.Join(", ", TypingOptions.Lookup("ChW", glossary, exact: false)));
+    var snippets = TypingOptions.Entries("invalid\n=t\n srpt = Service Report\nx=a=b");
+    CheckOpt("exact shortcuts parse",
+        snippets.Count == 2
+        && TypingOptions.Lookup("sr", snippets, exact: true).Count == 0
+        && TypingOptions.Lookup("srpt", snippets, exact: true).SequenceEqual(new[] { "Service Report" })
+        && snippets.Any(e => e.Trigger == "x" && e.Value == "a=b"),
+        string.Join("; ", snippets.Select(e => e.Trigger + "=" + e.Value)));
+
+    var se = new SuggestionEngine();
+    se.SetTypingOptions(glossary, snippets, engineeringEnabled: true);
+    var chw = se.SuggestEnglish("chw", canReplace: true, limit: 5).Select(x => x.Title).ToList();
+    CheckOpt("glossary chw -> CHWP/CHWS/CHWR first",
+        chw.Count >= 3 && chw[0] == "CHWP" && chw[1] == "CHWS" && chw[2] == "CHWR",
+        string.Join(", ", chw));
+    CheckOpt("glossary chw rows replace typed token",
+        se.SuggestEnglish("chw", canReplace: true).Take(3).All(x => x.Kind == CandidateKind.Replace && x.Replace == "chw"),
+        "");
+
+    var learnedWin = "chwpersonal";
+    var lw = new LearnedWords();
+    // Record "now" — SuggestEnglish ranks with UtcNow (an old LastPicked decays below the floor).
+    lw.Record(learnedWin, WordLanguage.English, typed: false);
+    se.SetLearned(lw);
+    se.SetTypingOptions(glossary, new[] { ("srpt", "Service Report") }, engineeringEnabled: true);
+    var blended = se.SuggestEnglish("chw", canReplace: true, limit: 5).Select(x => x.Title).ToList();
+    // Learned prefix "chwpersonal" leads over glossary (Mac: shortcuts → learned → glossary).
+    CheckOpt("learned outranks glossary for chw*",
+        blended.Count > 0 && blended[0] == "chwpersonal" && blended.Contains("CHWP"),
+        string.Join(", ", blended));
+
+    var withShortcut = se.SuggestEnglish("srpt", canReplace: true, limit: 5);
+    CheckOpt("exact shortcut leads",
+        withShortcut.Count > 0 && withShortcut[0].Title == "Service Report" && withShortcut[0].IsShortcut,
+        string.Join(", ", withShortcut.Select(x => x.Title)));
+    se.SetTypingOptions(glossary, Array.Empty<(string, string)>(), engineeringEnabled: false);
+    var off = se.SuggestEnglish("chw", canReplace: true, limit: 5).Select(x => x.Title).ToList();
+    CheckOpt("engineering off hides glossary", !off.Contains("CHWP") && !off.Contains("CHWS"), string.Join(", ", off));
+}
+
 var nextEn = engine.SuggestNextWord("please", isBurmese: false).Select(x => x.Title).ToList();
 if (!nextEn.Contains("let me know")) { Console.WriteLine("FAIL en next please"); fails++; }
 else Console.WriteLine($"PASS en next please -> [{string.Join(", ", nextEn)}]");
@@ -257,11 +307,12 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     doc = ""; marked = "";
 
     // Shift+Space toggles to English; English is observe-only with Tab completion
+    // Use "comm" (not "quo") so engineering glossary Quotation* does not reorder the first row.
     var t = Send(0x20, shift: true, sendShiftFirst: false);
     Check("engine Shift+Space -> EN", t.Handled && t.ActiveLanguage == "en");
-    foreach (char ch in "quo") Send(char.ToUpperInvariant(ch));
+    foreach (char ch in "comm") Send(char.ToUpperInvariant(ch));
     var en = Send(0x09);
-    Check($"engine EN Tab completes quo -> {doc}", en.Handled && doc == "quotation");
+    Check($"engine EN Tab completes comm -> {doc}", en.Handled && doc == "commissioning");
     Send(0x20);
     foreach (char ch in "please") Send(char.ToUpperInvariant(ch));
     Send(0x20);
