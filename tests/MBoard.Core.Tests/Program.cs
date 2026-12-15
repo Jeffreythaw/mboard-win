@@ -1553,14 +1553,14 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
             iss.Contains("VersionInfoVersion={#AppVersion}", StringComparison.Ordinal));
         CheckIss("VersionInfoProductVersion set from AppVersion",
             iss.Contains("VersionInfoProductVersion={#AppVersion}", StringComparison.Ordinal));
-        CheckIss("AppVersion default is 0.7.0",
-            iss.Contains("#define AppVersion \"0.7.0\"", StringComparison.Ordinal));
+        CheckIss("AppVersion default is 0.7.1",
+            iss.Contains("#define AppVersion \"0.7.1\"", StringComparison.Ordinal));
         var coreCsproj = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(issPath)!, "..", "src", "MBoard.Core", "MBoard.Core.csproj"));
         var serverCsproj = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(issPath)!, "..", "src", "MBoard.Server", "MBoard.Server.csproj"));
-        CheckIss("MBoard.Core Version 0.7.0",
-            File.Exists(coreCsproj) && File.ReadAllText(coreCsproj).Contains("<Version>0.7.0</Version>", StringComparison.Ordinal));
-        CheckIss("MBoard.Server Version 0.7.0",
-            File.Exists(serverCsproj) && File.ReadAllText(serverCsproj).Contains("<Version>0.7.0</Version>", StringComparison.Ordinal));
+        CheckIss("MBoard.Core Version 0.7.1",
+            File.Exists(coreCsproj) && File.ReadAllText(coreCsproj).Contains("<Version>0.7.1</Version>", StringComparison.Ordinal));
+        CheckIss("MBoard.Server Version 0.7.1",
+            File.Exists(serverCsproj) && File.ReadAllText(serverCsproj).Contains("<Version>0.7.1</Version>", StringComparison.Ordinal));
     }
 }
 
