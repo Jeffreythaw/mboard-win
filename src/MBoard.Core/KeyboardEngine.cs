@@ -1120,18 +1120,31 @@ public sealed class KeyboardEngine
         (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || vk == VK_SPACE || vk == VK_BACK
         || (vk >= 0xBA && vk <= 0xC0) || (vk >= 0xDB && vk <= 0xDE) || (vk >= 0x60 && vk <= 0x6F);
 
+    /// <summary>
+    /// Mac AutoGrammarController.fire <c>isTyping</c>: never start Auto Grammar while a word is
+    /// still being composed, an English prefix is open, or a non-grammar suggestion bar is up.
+    /// </summary>
+    private bool IsTypingForGrammar()
+    {
+        if (!_composition.IsEmpty || _englishWord.Length > 0) return true;
+        if (_currentCandidates.Count == 0) return false;
+        // Word / rewrite / action rows mean the user is mid-choice. Grammar rows alone are ours.
+        return _currentCandidates.Any(c => c.Kind != CandidateKind.Grammar);
+    }
+
     private void ArmGrammarTimer(KeyEventRequest req)
     {
         var cfg = RewriteCfg;
         if (!cfg.IsAutoGrammarAllowed(_app) || !IsTypingKey(req.VkCode) || !AIReady) return;
         long gen = _grammarGen;
         var app = _app;
+        _grammarTimer?.Dispose();
         _grammarTimer = new Timer(_ =>
         {
             lock (_gate)
             {
-                if (gen != _grammarGen || app != _app || !_composition.IsEmpty || _rewritePhase != RewritePhase.Idle) return;
-                if (_currentCandidates.Count > 0 && _selectedIndex.HasValue) return; // user is navigating the popup
+                if (gen != _grammarGen || app != _app || _rewritePhase != RewritePhase.Idle) return;
+                if (IsTypingForGrammar()) return;
                 _pendingPoke = Poke.GrammarRead;
             }
             PokeFocusedApp?.Invoke(IpcProtocol.VK_CANDIDATE_CLICK);
@@ -1141,7 +1154,8 @@ public sealed class KeyboardEngine
     private void StartGrammarCheck(KeyEventRequest req)
     {
         var cfg = RewriteCfg;
-        if (!cfg.IsAutoGrammarAllowed(_app) || req.Before is null || !_composition.IsEmpty) return;
+        if (!cfg.IsAutoGrammarAllowed(_app) || req.Before is null) return;
+        if (IsTypingForGrammar()) return;
         if (AutoGrammar.ExtractCurrent(req.Before) is not AutoGrammar.Extracted ex) return;
         if (_grammarRecent.Contains(ex.Text)) return;
         if (RewriteMasking.BlockReason(ex.Text, cfg.MaxSourceScalars) != RewriteBlockReason.None) return;
@@ -1168,6 +1182,8 @@ public sealed class KeyboardEngine
                 if (!RewriteMasking.IsAcceptableVariant(corrected, mask.Masked)) return;
                 if (AutoGrammar.Restore(corrected, ex.Text, mask) is not string restored) return;
                 if (!AutoGrammar.ShouldShow(ex.Text, restored, changed)) return;
+                // 0.7.4: refuse completions that add / continue content words.
+                if (AutoGrammar.AddsContent(ex.Text, restored)) return;
                 _grammarRecent.Insert(restored);
                 _grammarPending = (ex.Text, ex.Trailing, restored, gen);
                 if (auto && AutoGrammar.IsSafeForAutoApply(ex.Text, restored))

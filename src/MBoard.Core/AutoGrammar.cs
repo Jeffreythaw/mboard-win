@@ -11,8 +11,10 @@ public static class AutoGrammar
     public const int MinLettersUnfinished = 8;
 
     /// <param name="Text">The sentence exactly as in the document (no leading space).</param>
-    /// <param name="Trailing">Whitespace between the sentence and the caret (kept, not replaced).</param>
-    public sealed record Extracted(string Text, string Trailing, bool Unfinished);
+    /// <param name="Trailing">Text between the extracted sentence and the caret (kept, not replaced).
+    /// May be trailing spaces, or spaces plus a half-typed last word when <see cref="ExcludesTrailingWord"/>.</param>
+    /// <param name="ExcludesTrailingWord">True when a half-typed last word was left out of <see cref="Text"/>.</param>
+    public sealed record Extracted(string Text, string Trailing, bool Unfinished, bool ExcludesTrailingWord = false);
 
     private static bool IsNewline(char c) => c is '\n' or '\r' or '\u2028' or '\u2029';
 
@@ -65,6 +67,19 @@ public static class AutoGrammar
         }
         while (start < end && (char.IsWhiteSpace(window[start]) || Closers.Contains(window[start]))) start++;
         if (start >= end) return null;
+        // No space before the caret: the last word may still be half typed ("ကျေး", "quo").
+        // Leave it out of what is read, sent and replaced; it is the user's, not the model's.
+        if (trailing.Length == 0)
+        {
+            int cut = end;
+            while (cut > start && !char.IsWhiteSpace(window[cut - 1])) cut--;
+            int kept = cut;
+            while (cut > start && char.IsWhiteSpace(window[cut - 1])) cut--;
+            if (cut <= start) return null;
+            var keptText = window[start..cut];
+            if (keptText.Count(char.IsLetter) < MinLettersUnfinished) return null;
+            return new Extracted(keptText, window[cut..], true, ExcludesTrailingWord: kept < end);
+        }
         var text = window[start..end];
         if (text.Count(char.IsLetter) < MinLettersUnfinished) return null;
         return new Extracted(text, trailing, true);
@@ -105,6 +120,33 @@ public static class AutoGrammar
 
     public static bool ShouldShow(string original, string corrected, bool changed) =>
         changed && NormalizeWhitespace(original) != NormalizeWhitespace(corrected);
+
+    /// <summary>
+    /// Grammar fixes only: refuse a result that continues the text (completes the last word,
+    /// adds words at the end) or brings in content words the writer never used.
+    /// Port of Mac <c>AutoGrammarDecision.addsContent</c> (0.7.4).
+    /// </summary>
+    public static bool AddsContent(string original, string corrected)
+    {
+        static string Core(string s)
+        {
+            var t = NormalizeWhitespace(s);
+            while (t.Length > 0 && (Terminators.Contains(t[^1]) || Closers.Contains(t[^1]) || t[^1] is ',' or '၊'))
+                t = t[..^1];
+            return t.Trim();
+        }
+        var o = Core(original);
+        var c = Core(corrected);
+        if (o.Length == 0) return true;
+        // Pure continuation: same text with more after it.
+        if (c.Length > o.Length && c.StartsWith(o, StringComparison.OrdinalIgnoreCase)) return true;
+        // Myanmar has no spaces between words, so count Myanmar letters instead of words.
+        static int MyanmarLetters(string s) =>
+            s.Count(ch => (ch >= '\u1000' && ch <= '\u102A') || (ch >= '\u103F' && ch <= '\u104F'));
+        int mo = MyanmarLetters(o), mc = MyanmarLetters(c);
+        if (mc > mo + Math.Max(2, mo / 5)) return true;
+        return LocalEditCheck.AddedWords(o, c).Count > 0;
+    }
 
     /// <summary>Exact surface text for each placeholder, recovered by aligning masked text with the original.</summary>
     public static Dictionary<string, string>? SurfaceMap(string original, string masked)
