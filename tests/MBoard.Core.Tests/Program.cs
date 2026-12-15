@@ -119,6 +119,42 @@ var mmSug = engine.SuggestBurmese("ကျေး").Select(x => x.Title).ToList();
 if (!mmSug.Contains("ကျေးဇူးတင်ပါတယ်")) { Console.WriteLine("FAIL mm ကျေး"); fails++; }
 else Console.WriteLine($"PASS mm ကျေး -> [{string.Join(", ", mmSug)}]");
 
+// myWord frequency ranking (Mac Completions / BurmeseWordFreq.txt) — dictionary-only golden prefixes
+{
+    void CheckFreq(string name, bool cond, string detail = "")
+    {
+        if (!cond) { Console.WriteLine($"FAIL {name}{(detail.Length > 0 ? ": " + detail : "")}"); fails++; }
+        else Console.WriteLine($"PASS {name}");
+    }
+    var freqKyay = engine.DictionaryMatches("ကျေး");
+    CheckFreq("freq ကျေး -> ကျေးဇူး first", freqKyay.FirstOrDefault() == "ကျေးဇူး", string.Join(", ", freqKyay));
+    var freqMyan = engine.DictionaryMatches("မြန်");
+    CheckFreq("freq မြန် -> မြန်မာ first", freqMyan.FirstOrDefault() == "မြန်မာ", string.Join(", ", freqMyan));
+    var freqSa = engine.DictionaryMatches("စာ");
+    CheckFreq("freq စာ -> စာအုပ် in top 6", freqSa.Contains("စာအုပ်"), string.Join(", ", freqSa));
+    // Higher corpus count must score better than a rare peer with similar length (same prefix).
+    int bonusThanks = Completions.FrequencyBonus(Completions.BurmeseFrequency("ကျေးဇူး"));
+    int bonusRare = Completions.FrequencyBonus(Completions.BurmeseFrequency("ကျေးစွပ်"));
+    CheckFreq("freq bonus ကျေးဇူး > ကျေးစွပ်", bonusThanks > bonusRare, $"thanks={bonusThanks} rare={bonusRare}");
+    int scoreThanks = Completions.BurmeseDictionaryRankScore("ကျေးဇူး", "ကျေး");
+    int scoreRare = Completions.BurmeseDictionaryRankScore("ကျေးစွပ်", "ကျေး");
+    CheckFreq("rankScore ကျေးဇူး < ကျေးစွပ်", scoreThanks < scoreRare, $"thanks={scoreThanks} rare={scoreRare}");
+    // Exhaustive top-6 must match DictionaryMatches for a few prefixes (Mac SuggestionTests).
+    if (File.Exists(dictPath))
+    {
+        var all = File.ReadLines(dictPath).Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+        foreach (var prefix in new[] { "အ", "မ", "ပြ", "စစ်", "ကျေး" })
+        {
+            var reference = all.Where(w => w != prefix && w.StartsWith(prefix, StringComparison.Ordinal))
+                .Select(w => (w, Completions.BurmeseDictionaryRankScore(w, prefix)))
+                .OrderBy(x => x.Item2).ThenBy(x => x.w, StringComparer.Ordinal)
+                .Take(6).Select(x => x.w).ToList();
+            var top = engine.DictionaryMatches(prefix, 6);
+            CheckFreq("exhaustive " + prefix, top.SequenceEqual(reference), $"got=[{string.Join(", ", top)}] ref=[{string.Join(", ", reference)}]");
+        }
+    }
+}
+
 var enSug = engine.SuggestEnglish("quo").Select(x => x.Title).ToList();
 if (!enSug.Contains("quotation")) { Console.WriteLine("FAIL en quo"); fails++; }
 else Console.WriteLine($"PASS en quo -> [{string.Join(", ", enSug)}]");

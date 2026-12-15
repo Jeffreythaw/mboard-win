@@ -10,7 +10,7 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 ## What's new in 0.6.0 — macOS feature parity
 
 - **Learns your words** (Burmese + English): picks and typed words with a 30-day half-life and preceding-word context (`learned-words.json`), personal next-word pairs (`learned-bigrams.json`). Tray → *Learn My Words* / *Clear Learned Words…*.
-- **Smarter suggestions** (ported from mboard-mac): conversational Burmese list with speech-ending ranking, updated `BurmeseWords.txt`, Burmese/English trigram + next-word phrase maps, ranked work/engineering vocabulary.
+- **Smarter suggestions** (ported from mboard-mac): conversational Burmese list with speech-ending ranking, updated `BurmeseWords.txt`, **myWord corpus frequency ranking** (`BurmeseWordFreq.txt`) so everyday words lead dictionary matches, Burmese/English trigram + next-word phrase maps, ranked work/engineering vocabulary.
 - **English fixes**: common typos (`teh` → `the`), missing apostrophes (`dont` → `don't`), joined words (`seeyou` → `see you`) — shown as rows that replace the word (Tab).
 - **Arithmetic**: type `12+7=` (or `၁၂+၇=`) → Tab appends `19`, or pick the second row to replace the expression.
 - **Text replacements**: `%APPDATA%\MBoard\text-replacements.txt` (`shortcut<TAB>replacement`). Space expands, Backspace right after undoes.
@@ -38,6 +38,7 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 - **Original MBoard Core**: Based on **[MBoard](https://github.com/eimg/mboard)** by **Ei Maung ([@eimg](https://github.com/eimg))** (MIT License).
 - **macOS Sibling Project**: [Jeffreythaw/mboard-mac](https://github.com/Jeffreythaw/mboard-mac).
 - **Burmese Word List**: ICU Burmese word-break dictionary (`resources/BurmeseWords-LICENSE.txt`).
+- **Burmese Word Frequencies**: `resources/BurmeseWordFreq.txt` derived from [myWord](https://github.com/ye-kyaw-thu/myWord) by Ye Kyaw Thu (MIT; see `resources/BurmeseWordFreq-LICENSE.txt`).
 - **Popup Font**: Masterpiece Yay Chan Zin (`resources/MasterpieceYayChanZin.ttf`).
 
 ## Download & Install (Windows 10/11 x64)

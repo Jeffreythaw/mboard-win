@@ -27,6 +27,22 @@ public sealed class SuggestionEngine
         }
         // Prefix lookup uses a binary search, so the list must be in ordinal order.
         _burmeseDict.Sort(StringComparer.Ordinal);
+
+        // Sibling myWord frequency table (Mac BurmeseWordFreq.txt) for dictionary ranking.
+        var dir = Path.GetDirectoryName(filePath);
+        var freqPath = string.IsNullOrEmpty(dir) ? "BurmeseWordFreq.txt" : Path.Combine(dir, "BurmeseWordFreq.txt");
+        Completions.LoadBurmeseFrequencies(freqPath);
+    }
+
+    /// <summary>
+    /// Dictionary-only Burmese matches (length + myWord frequency ranking). For tests / headless checks.
+    /// Port of Mac <c>Completions.burmeseDictionaryMatches</c> / <c>BurmeseWordList.matches</c>.
+    /// </summary>
+    public List<string> DictionaryMatches(string prefix, int limit = 6)
+    {
+        if (string.IsNullOrEmpty(prefix) || limit <= 0 || _burmeseDict.Count == 0)
+            return new List<string>();
+        return RankDictionaryPrefix(prefix, limit);
     }
 
     public void SetLearned(LearnedWords learned) => Learned = learned;
@@ -107,18 +123,47 @@ public sealed class SuggestionEngine
         foreach (var w in Completions.ConversationalMatches(prefix)) Add(w, false);
         if (results.Count < limit && _burmeseDict.Count > 0)
         {
-            int idx = LowerBound(_burmeseDict, prefix);
-            var candidates = new List<string>();
-            for (int i = idx; i < _burmeseDict.Count && candidates.Count < 96; i++)
-            {
-                if (!_burmeseDict[i].StartsWith(prefix, StringComparison.Ordinal)) break;
-                if (_burmeseDict[i] != prefix) candidates.Add(_burmeseDict[i]);
-            }
-            foreach (var w in candidates.Select((w, i) => (w, i))
-                         .OrderBy(x => Completions.BurmeseDictionaryRankScore(x.w, prefix)).ThenBy(x => x.i).Select(x => x.w))
+            foreach (var w in RankDictionaryPrefix(prefix, limit))
                 Add(w, false);
         }
         return results;
+    }
+
+    /// <summary>
+    /// Top-<paramref name="limit"/> dictionary words for <paramref name="prefix"/> by
+    /// <see cref="Completions.BurmeseDictionaryRankScore"/> (length penalty − myWord frequency bonus).
+    /// Scans the full UTF-8-sorted prefix range (Mac <c>BurmeseWordList.matches</c>), not a fixed window of 96.
+    /// </summary>
+    private List<string> RankDictionaryPrefix(string prefix, int limit)
+    {
+        int idx = LowerBound(_burmeseDict, prefix);
+        // Keep only the best k over the whole prefix range (frequent words can sit far down
+        // the sorted list). Early-out when remaining UTF-8 length cannot beat the current worst.
+        var best = new List<(int Score, int Index, string Word)>(limit);
+        for (int i = idx; i < _burmeseDict.Count; i++)
+        {
+            var word = _burmeseDict[i];
+            if (!word.StartsWith(prefix, StringComparison.Ordinal)) break;
+            if (word.Length == prefix.Length) continue;
+
+            // Cheap lower bound: added BMP length cannot beat the current worst even with max freq bonus.
+            if (best.Count == limit)
+            {
+                int worst = best[^1].Score;
+                int addedLen = word.Length - prefix.Length;
+                if (addedLen - Completions.MaxFrequencyBonus >= worst) continue;
+            }
+
+            int score = Completions.BurmeseDictionaryRankScore(word, prefix);
+            int slot = best.FindIndex(x => x.Score > score || (x.Score == score && x.Index > i));
+            if (slot < 0) slot = best.Count;
+            if (slot < limit)
+            {
+                best.Insert(slot, (score, i, word));
+                if (best.Count > limit) best.RemoveAt(best.Count - 1);
+            }
+        }
+        return best.Select(x => x.Word).ToList();
     }
 
     // ---------------- English

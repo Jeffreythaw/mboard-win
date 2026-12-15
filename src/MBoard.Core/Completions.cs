@@ -280,7 +280,50 @@ public static class Completions
 
     private static readonly string[] FormalSuffixes = { "သည်", "သော", "ခြင်း", "၏", "၍", "နှင့်", "သော်", "မည်" };
 
-    /// <summary>Lower is better. Long dictionary glosses and literary endings sink.</summary>
+    /// <summary>
+    /// Corpus counts from myWord (MIT) loaded from <c>BurmeseWordFreq.txt</c>.
+    /// See <c>resources/BurmeseWordFreq-LICENSE.txt</c>.
+    /// </summary>
+    private static Dictionary<string, int> _burmeseFrequencies = new(StringComparer.Ordinal);
+
+    /// <summary>Load tab-separated <c>word\tcount</c> lines (Mac <c>BurmeseWordFreq.txt</c>).</summary>
+    public static void LoadBurmeseFrequencies(string? filePath)
+    {
+        var next = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath))
+        {
+            next.EnsureCapacity(16_000);
+            foreach (var line in File.ReadLines(filePath, Encoding.UTF8))
+            {
+                int tab = line.IndexOf('\t');
+                if (tab <= 0) continue;
+                if (!int.TryParse(line.AsSpan(tab + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int count))
+                    continue;
+                next[line[..tab]] = count;
+            }
+        }
+        _burmeseFrequencies = next;
+    }
+
+    public static int BurmeseFrequency(string word) =>
+        _burmeseFrequencies.TryGetValue(word, out int count) ? count : 0;
+
+    /// <summary>
+    /// Bonus subtracted from the length penalty: ~log2(count), capped so a very common long
+    /// word still cannot beat a short exact continuation by too much (Mac Completions.swift).
+    /// </summary>
+    public const int MaxFrequencyBonus = 14;
+
+    public static int FrequencyBonus(int count)
+    {
+        if (count <= 1) return 0;
+        return Math.Min(MaxFrequencyBonus, (int)Math.Log2(count));
+    }
+
+    /// <summary>
+    /// Lower is better. Length / formal penalties minus myWord corpus frequency bonus
+    /// (Mac <c>rankScore − frequencyBonus</c>).
+    /// </summary>
     public static int BurmeseDictionaryRankScore(string word, string prefix)
     {
         int prefixLen = ScalarCount(prefix);
@@ -291,7 +334,7 @@ public static class Completions
         if (added > 8) penalty += (added - 8) * 3;
         if (scalars > 5 && FormalSuffixes.Any(s => word.EndsWith(s, StringComparison.Ordinal))) penalty += 18;
         if (scalars > 12) penalty += (scalars - 12) * 3;
-        return penalty;
+        return penalty - FrequencyBonus(BurmeseFrequency(word));
     }
 
     public static bool IsMyanmar(char c) => c >= 'က' && c <= '႟';
