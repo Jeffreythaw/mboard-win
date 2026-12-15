@@ -47,6 +47,8 @@ public sealed class KeyboardEngine
     private DateTime _rewriteConfigStamp;
 
     private bool _isBurmese = true;
+    /// <summary>Mac <c>oneWordEnglish</c>: one English term while still in Myanmar mode.</summary>
+    private bool _oneWordEnglish;
     private string _committedPrefix = string.Empty;
     private string _englishWord = string.Empty;
     private string? _previousWord;
@@ -121,6 +123,16 @@ public sealed class KeyboardEngine
             }
         }
     }
+
+    /// <summary>Temporary English word in Myanmar mode (Mac <c>mixedTyping</c>). Hotkey: Alt+Shift+Space.</summary>
+    public bool MixedTyping
+    {
+        get { lock (_gate) return _settings.MixedTyping; }
+        set { lock (_gate) { _settings.MixedTyping = value; SaveSettingsLocked(); if (!value) _oneWordEnglish = false; } }
+    }
+
+    /// <summary>True while one-word English is active (Myanmar mode stays selected).</summary>
+    public bool IsTemporaryEnglish { get { lock (_gate) return _oneWordEnglish; } }
 
     public bool AutoGrammarEnabled
     {
@@ -275,12 +287,16 @@ public sealed class KeyboardEngine
             // Any open composition is left for the app to terminate (it commits via OnCompositionTerminated).
             _composition.Clear();
             ResetWordState();
+            _oneWordEnglish = false;
             _isBurmese = !_isBurmese;
             ClearCandidates();
             CancelRewriteLocked();
         }
         LanguageChanged?.Invoke(IsBurmese);
     }
+
+    /// <summary>True when keys should be treated as English (full EN mode or temporary English word).</summary>
+    private bool TypingEnglish => !_isBurmese || _oneWordEnglish;
 
     /// <summary>Mouse click on a popup row: remember it and poke the focused app's TSF DLL with VK_F24.</summary>
     public void AcceptByClick(SuggestionItem item)
@@ -307,7 +323,9 @@ public sealed class KeyboardEngine
             }
             if (!string.IsNullOrEmpty(req.App)) _app = req.App.ToLowerInvariant();
             resp = HandleLocked(req, ref languageChanged);
+            // ActiveLanguage stays Myanmar during temporary English (Mac: activeLanguage unchanged).
             resp.ActiveLanguage = _isBurmese ? "my" : "en";
+            resp.TemporaryEnglish = _oneWordEnglish;
             resp.HasCandidates = _currentCandidates.Count > 0;
         }
         if (languageChanged) LanguageChanged?.Invoke(resp.ActiveLanguage == "my");
@@ -340,6 +358,7 @@ public sealed class KeyboardEngine
             // so never send it back as CommitText (that would type it twice): just forget our copy.
             _composition.Clear();
             ResetWordState();
+            _oneWordEnglish = false;
             _pendingClick = null;
             _expansionUndo = null;
             if (req.Action != "commit")
@@ -374,12 +393,28 @@ public sealed class KeyboardEngine
         if (req.Ctrl && req.Alt && !req.Shift && req.VkCode == VK_Z)
             return UndoReplacement();
 
+        // Alt+Shift+Space: temporary English word while in Myanmar (Mac ⌥⇧Space / mixedTyping).
+        // Prefer Alt+Shift+Space (maps ⌥⇧Space). Windows Alt+Shift alone may switch input languages;
+        // this chord includes Space and is consumed only when MBoard is the active TIP.
+        if (req.VkCode == VK_SPACE && req.Alt && req.Shift && !req.Ctrl && _isBurmese && _settings.MixedTyping)
+        {
+            var pending = _composition.FinalizedText;
+            _composition.Clear();
+            ResetWordState();
+            ForgetPrevious();
+            _oneWordEnglish = !_oneWordEnglish;
+            ClearCandidates();
+            CancelRewriteLocked();
+            return new KeyEventResponse { Handled = true, CommitText = pending, MarkedText = "" };
+        }
+
         // Shift + Space toggles MM / EN mode
         if (req.VkCode == VK_SPACE && req.Shift && !req.Ctrl && !req.Alt)
         {
             var pending = _composition.FinalizedText;
             _composition.Clear();
             ResetWordState();
+            _oneWordEnglish = false;
             _isBurmese = !_isBurmese;
             ClearCandidates();
             CancelRewriteLocked();
@@ -391,6 +426,7 @@ public sealed class KeyboardEngine
         if (req.Ctrl || req.Alt)
         {
             CancelRewriteLocked();
+            _oneWordEnglish = false;
             return CommitAndPassThrough();
         }
 
@@ -429,7 +465,15 @@ public sealed class KeyboardEngine
             ClearCandidates();
         _grammarPending = null;
 
-        var response = _isBurmese ? HandleBurmese(req) : HandleEnglish(req);
+        var response = TypingEnglish ? HandleEnglish(req) : HandleBurmese(req);
+        // Space / Return / Escape end the temporary English word (Mac oneWordEnglish / resetBuffers).
+        if (_oneWordEnglish && req.VkCode is VK_SPACE or VK_RETURN or VK_ESCAPE)
+        {
+            _oneWordEnglish = false;
+            ResetWordState();
+            ForgetPrevious();
+            ClearCandidates();
+        }
         ArmGrammarTimer(req);
         return response;
     }
@@ -764,10 +808,11 @@ public sealed class KeyboardEngine
         ResetWordState();
         ClearCandidates();
 
+        bool typingEnglish = TypingEnglish;
         if (chosen.Kind == CandidateKind.Replace && chosen.Replace is string input)
         {
             // Mac shortcuts: accept without learning / previous-word context.
-            if (!chosen.IsShortcut && !_isBurmese && LooksLikeWord(chosen.Title) && _settings.LearningEnabled)
+            if (!chosen.IsShortcut && typingEnglish && LooksLikeWord(chosen.Title) && _settings.LearningEnabled)
             {
                 _suggestions.RecordWord(chosen.Title, isBurmese: false, _previousWord, typed: false);
                 MarkDirty();
@@ -790,12 +835,12 @@ public sealed class KeyboardEngine
         if (_settings.LearningEnabled)
         {
             _suggestions.RecordBigram(_previousWord, chosen.Title);
-            _suggestions.RecordWord(chosen.Title, _isBurmese, _previousWord, typed: false);
+            _suggestions.RecordWord(chosen.Title, isBurmese: !typingEnglish, _previousWord, typed: false);
             MarkDirty();
         }
         ShiftPrevious(chosen.Title);
         // Burmese is unspaced: offer the next word right away. English waits for Space.
-        if (_isBurmese) ShowNextWordCandidates(isBurmese: true);
+        if (_isBurmese && !_oneWordEnglish) ShowNextWordCandidates(isBurmese: true);
         return new KeyEventResponse { Handled = true, CommitText = commit, MarkedText = "" };
     }
 

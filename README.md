@@ -15,6 +15,7 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 - **Arithmetic**: type `12+7=` (or `၁၂+၇=`) → Tab appends `19`, or pick the second row to replace the expression.
 - **Text replacements**: `%APPDATA%\MBoard\text-replacements.txt` (`shortcut<TAB>replacement`). Space expands, Backspace right after undoes.
 - **Text shortcuts + engineering dictionary** (Mac parity): `%APPDATA%\MBoard\text-shortcuts.txt` and `engineering-dictionary.txt` (`trigger=expansion`). Exact shortcuts lead the suggestion popup; then learned words; then glossary (e.g. `chw` → CHWP / CHWS / CHWR). Tray toggles *Engineering Dictionary* and opens the files for edit. Shortcuts are never auto-expanded (use text replacements for Space expand).
+- **Temporary English word** (Mac `mixedTyping` / ⌥⇧Space): while in Myanmar (`MM`), **`Alt+Shift+Space`** starts one English term without leaving MM; **Space** or **Return** (or Escape) ends it and returns to Myanmar typing. **`Shift+Space`** still toggles full MM ↔ EN. Tray → *Temporary English in Myanmar*. Note: Windows may use **Alt+Shift** alone for the system language switch; MBoard only consumes **Alt+Shift+Space** when its TIP is active. If that chord conflicts on your PC, turn off the legacy Alt+Shift language hotkey under Windows Settings → Time & language → Typing → Advanced keyboard settings → Input language hot keys.
 - **✦ AI Rewrite** — `Ctrl+Alt+R` on the current paragraph (or the selection) → Friendly / Professional / Brief; `Ctrl+Alt+Z` undoes. Privacy guards from mboard-mac: @/URL/path/secret refusal, digits + times masked before sending, password-manager apps denied, confirm per app (browsers once per session).
 - **✦ Auto Grammar** (opt-in, tray): after a 2 s pause the current sentence is corrected in place (`Ctrl+Alt+Z` undoes) or offered as a row (`"autoGrammarApply": "suggest"` in `rewrite-config.json`). Rate-limited to 6/min.
 - **AI suggestions in English mode** too (same debounce as Burmese).
@@ -49,7 +50,7 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
    - installs `MBoard.Server.exe`, `MBoardTSF.dll`, and the `Masterpiece Yay Chan Zin` Burmese font,
    - registers `MBoardTSF.dll` with Windows Text Services Framework (`regsvr32`),
    - optionally adds MBoard to Windows startup and launches the tray host.
-3. Toggle Burmese (`MM`) ↔ English (`EN`) with **`Shift + Space`** (or left-click the tray icon).
+3. Toggle Burmese (`MM`) ↔ English (`EN`) with **`Shift + Space`** (or left-click the tray icon). While in MM, **`Alt + Shift + Space`** types one temporary English word; Space or Return returns to Myanmar.
 4. Suggestions: **Tab** accepts the first one, **↑ / ↓ + Enter** picks another, **Esc** closes the popup, or click a row.
 5. *(Optional AI Suggestions)* Edit `%APPDATA%\MBoard\ai-config.json` and add up to 3 Gemini API keys under `"apiKeys": ["KEY_1", "KEY_2", "KEY_3"]` (sent via `x-goog-api-key` header with automatic rotation on HTTP `429` / quota limits).
 

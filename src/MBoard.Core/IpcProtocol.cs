@@ -54,6 +54,8 @@ public sealed class KeyEventResponse
     public string? CommitText { get; set; }
     public string? MarkedText { get; set; }
     public string ActiveLanguage { get; set; } = "my";
+    /// <summary>True while typing one English term in Myanmar mode (Alt+Shift+Space / mixedTyping).</summary>
+    public bool TemporaryEnglish { get; set; }
     public bool HasCandidates { get; set; }
     /// <summary>When set, the DLL replaces exactly this text right before the caret with CommitText —
     /// only after re-reading the document and verifying it is still there (otherwise nothing is inserted).</summary>

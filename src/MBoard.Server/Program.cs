@@ -88,6 +88,9 @@ public static class Program
         var editShortcuts = new ToolStripMenuItem("Edit Text Shortcuts…");
         editShortcuts.Click += (_, _) => OpenFile(engine.TextShortcutsPath);
 
+        var mixedItem = new ToolStripMenuItem("Temporary English in Myanmar (Alt+Shift+Space)") { Checked = engine.MixedTyping, CheckOnClick = true };
+        mixedItem.CheckedChanged += (_, _) => engine.MixedTyping = mixedItem.Checked;
+
         var rewriteItem = new ToolStripMenuItem("✦ AI Rewrite (Ctrl+Alt+R)") { Checked = engine.RewriteEnabled, CheckOnClick = true };
         rewriteItem.CheckedChanged += (_, _) => engine.RewriteEnabled = rewriteItem.Checked;
 
@@ -168,6 +171,7 @@ public static class Program
         menu.Items.Add(engineeringItem);
         menu.Items.Add(editDictionary);
         menu.Items.Add(editShortcuts);
+        menu.Items.Add(mixedItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(rewriteItem);
         menu.Items.Add(grammarItem);
