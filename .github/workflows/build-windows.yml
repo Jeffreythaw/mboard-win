@@ -53,6 +53,11 @@ jobs:
           cmake -S src/MBoard.TSF -B build/tsf-x64 -A x64
           cmake --build build/tsf-x64 --config Release
 
+      - name: Build mboard-local-translator.exe (x64)
+        shell: pwsh
+        run: |
+          powershell -File tools/local-translation/build.ps1 -OutPath "$PWD\build\helpers\mboard-local-translator.exe"
+
       - name: Publish MBoard.Server (win-x64 self-contained)
         run: dotnet publish src/MBoard.Server -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -o build/server
 
@@ -61,8 +66,10 @@ jobs:
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           New-Item -ItemType Directory -Force -Path build/dist/resources | Out-Null
+          New-Item -ItemType Directory -Force -Path build/dist/Helpers | Out-Null
           Copy-Item build/tsf-x64/Release/MBoardTSF.dll build/dist/
           Copy-Item build/server/* build/dist/ -Recurse
+          Copy-Item build/helpers/mboard-local-translator.exe build/dist/Helpers/
           Copy-Item resources/* build/dist/resources/ -Recurse
           Copy-Item README.md, LICENSE build/dist/
           $zipPath = "build/MBoard-$tag-win-x64.zip"

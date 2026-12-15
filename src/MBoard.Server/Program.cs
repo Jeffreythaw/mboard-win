@@ -48,12 +48,13 @@ public static class Program
 
         void RefreshTray()
         {
-            bool busy = activity is "rewriting" or "grammar";
+            bool busy = activity is "rewriting" or "translating" or "grammar";
             tray.Icon = isBurmese ? (busy ? mmBusyIcon : mmIcon) : (busy ? enBusyIcon : enIcon);
             var mode = isBurmese ? "MM" : "EN";
             tray.Text = activity switch
             {
                 "rewriting" => $"MBoard ({mode}) ✦ Rewriting…",
+                "translating" => $"MBoard ({mode}) Translating…",
                 "grammar" => $"MBoard ({mode}) ✦ Checking grammar…",
                 _ => $"MBoard ({mode}) — Shift+Space to switch",
             };
@@ -100,6 +101,9 @@ public static class Program
         var rewriteItem = new ToolStripMenuItem("✦ AI Rewrite (Ctrl+Alt+R)") { Checked = engine.RewriteEnabled, CheckOnClick = true };
         rewriteItem.CheckedChanged += (_, _) => engine.RewriteEnabled = rewriteItem.Checked;
 
+        var localTranslateItem = new ToolStripMenuItem("Local Translate… (Ctrl+Alt+L)");
+        localTranslateItem.Click += (_, _) => engine.RequestLocalTranslate();
+
         var grammarItem = new ToolStripMenuItem("✦ Auto Grammar") { Checked = engine.AutoGrammarEnabled, CheckOnClick = true };
         grammarItem.CheckedChanged += (_, _) => engine.AutoGrammarEnabled = grammarItem.Checked;
 
@@ -108,6 +112,101 @@ public static class Program
 
         var rewriteSettings = new ToolStripMenuItem("Rewrite / Grammar Settings…");
         rewriteSettings.Click += (_, _) => OpenFile(engine.RewriteConfigPath);
+
+        bool downloadingLocalModel = false;
+        var localModelsRoot = new ToolStripMenuItem("Local Models");
+
+        void RebuildLocalModelsMenu()
+        {
+            localModelsRoot.DropDownItems.Clear();
+            var ready = LocalTranslation.Ready;
+            var header = downloadingLocalModel
+                ? "Downloading Myanmar Translator…"
+                : ready
+                    ? "Myanmar Translator 210M Pro · Ready offline"
+                    : LocalTranslation.HelperExists
+                        ? "Myanmar Translator 210M Pro · 424 MB"
+                        : "Myanmar Translator — helper not installed";
+            localModelsRoot.DropDownItems.Add(new ToolStripMenuItem(header) { Enabled = false });
+
+            if (!downloadingLocalModel && LocalTranslation.HelperExists)
+            {
+                if (ready)
+                {
+                    var remove = new ToolStripMenuItem("Remove Download");
+                    remove.Click += (_, _) =>
+                    {
+                        var answer = System.Windows.Forms.MessageBox.Show(
+                            "Remove downloaded Myanmar Translator?\n\nYou can download the 424 MB model again. Keyboard and AI settings stay unchanged.",
+                            "MBoard", MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
+                        if (answer != DialogResult.OK) return;
+                        try { LocalTranslation.RemoveDownload(); }
+                        catch (Exception ex)
+                        {
+                            System.Windows.Forms.MessageBox.Show(ex.Message, "Could not remove download",
+                                MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                        RebuildLocalModelsMenu();
+                    };
+                    localModelsRoot.DropDownItems.Add(remove);
+                }
+                else
+                {
+                    var download = new ToolStripMenuItem("Download English ↔ Myanmar (424 MB)");
+                    download.Click += async (_, _) =>
+                    {
+                        if (downloadingLocalModel) return;
+                        downloadingLocalModel = true;
+                        RebuildLocalModelsMenu();
+                        tray.ShowBalloonTip(4000, "MBoard", "Downloading Myanmar Translator (SHA-checked)…", ToolTipIcon.Info);
+                        try
+                        {
+                            await LocalTranslation.DownloadAsync();
+                            tray.ShowBalloonTip(5000, "MBoard", "Myanmar Translator ready offline.", ToolTipIcon.Info);
+                        }
+                        catch (Exception ex)
+                        {
+                            System.Windows.Forms.MessageBox.Show(
+                                ex.Message + "\n\nNo cloud translation was used. Your existing install was not changed.",
+                                "Could not download the local model",
+                                MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                        finally
+                        {
+                            downloadingLocalModel = false;
+                            RebuildLocalModelsMenu();
+                        }
+                    };
+                    localModelsRoot.DropDownItems.Add(download);
+                }
+            }
+
+            localModelsRoot.DropDownItems.Add(new ToolStripSeparator());
+            foreach (var (value, title) in new[] { ("auto", "Target: Automatic"), ("en", "Target: English"), ("my", "Target: Myanmar") })
+            {
+                var item = new ToolStripMenuItem(title)
+                {
+                    Checked = string.Equals(engine.LocalTranslationTarget, value, StringComparison.OrdinalIgnoreCase),
+                    Tag = value,
+                };
+                item.Click += (_, _) =>
+                {
+                    engine.LocalTranslationTarget = (string)item.Tag!;
+                    RebuildLocalModelsMenu();
+                };
+                localModelsRoot.DropDownItems.Add(item);
+            }
+
+            localModelsRoot.DropDownItems.Add(new ToolStripSeparator());
+            var openFolder = new ToolStripMenuItem("Open Local Models Folder");
+            openFolder.Click += (_, _) =>
+            {
+                Directory.CreateDirectory(LocalTranslation.Root);
+                OpenFile(LocalTranslation.Root);
+            };
+            localModelsRoot.DropDownItems.Add(openFolder);
+        }
+        RebuildLocalModelsMenu();
 
         var clearItem = new ToolStripMenuItem("Clear Learned Words…");
         clearItem.Click += (_, _) =>
@@ -251,6 +350,8 @@ public static class Program
         menu.Items.Add(popupLayoutItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(rewriteItem);
+        menu.Items.Add(localTranslateItem);
+        menu.Items.Add(localModelsRoot);
         menu.Items.Add(grammarItem);
         menu.Items.Add(aiConfigItem);
         menu.Items.Add(rewriteSettings);
@@ -267,6 +368,7 @@ public static class Program
             // rewrite-config.json may have been edited by hand.
             grammarItem.Checked = engine.AutoGrammarEnabled;
             rewriteItem.Checked = engine.RewriteEnabled;
+            RebuildLocalModelsMenu();
         };
         tray.ContextMenuStrip = menu;
         tray.MouseClick += (_, e) =>
@@ -292,7 +394,7 @@ public static class Program
         {
             app.Dispatcher.BeginInvoke(() =>
             {
-                activity = state is "rewriting" or "grammar" ? state : null;
+                activity = state is "rewriting" or "translating" or "grammar" ? state : null;
                 RefreshTray();
             });
         };
