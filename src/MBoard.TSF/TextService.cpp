@@ -48,7 +48,9 @@ bool InputScopeIsPassword(ITfContext* pic, TfEditCookie ec) {
                 if (SUCCEEDED(scope->GetInputScopes(&scopes, &count)) && scopes && count > 0) {
                     for (UINT i = 0; i < count; i++) {
                         InputScope s = scopes[i];
-                        if (s == IS_PASSWORD || s == IS_PASSWORD_NUMERIC || s == IS_PRIVATE_TEXT) {
+                        // IS_PASSWORD (18) is the documented secure-field scope in inputscope.h.
+                        // Do not reference later enum names — older Windows SDKs omit them.
+                        if (s == IS_PASSWORD) {
                             secure = true;
                             break;
                         }
