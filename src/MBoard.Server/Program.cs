@@ -91,6 +91,11 @@ public static class Program
         var mixedItem = new ToolStripMenuItem("Temporary English in Myanmar (Alt+Shift+Space)") { Checked = engine.MixedTyping, CheckOnClick = true };
         mixedItem.CheckedChanged += (_, _) => engine.MixedTyping = mixedItem.Checked;
 
+        var horizontalPopup = !string.Equals(engine.PopupLayout, "Vertical", StringComparison.OrdinalIgnoreCase);
+        var popupLayoutItem = new ToolStripMenuItem("Horizontal Suggestion Bar") { Checked = horizontalPopup, CheckOnClick = true };
+        popupLayoutItem.CheckedChanged += (_, _) =>
+            engine.PopupLayout = popupLayoutItem.Checked ? "Horizontal" : "Vertical";
+
         var rewriteItem = new ToolStripMenuItem("✦ AI Rewrite (Ctrl+Alt+R)") { Checked = engine.RewriteEnabled, CheckOnClick = true };
         rewriteItem.CheckedChanged += (_, _) => engine.RewriteEnabled = rewriteItem.Checked;
 
@@ -172,6 +177,7 @@ public static class Program
         menu.Items.Add(editDictionary);
         menu.Items.Add(editShortcuts);
         menu.Items.Add(mixedItem);
+        menu.Items.Add(popupLayoutItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(rewriteItem);
         menu.Items.Add(grammarItem);
@@ -224,7 +230,8 @@ public static class Program
 
         engine.CandidatesUpdated += (items, x, y, h, sel) =>
         {
-            app.Dispatcher.BeginInvoke(() => popup.ShowCandidates(items, x, y, h, sel));
+            app.Dispatcher.BeginInvoke(() =>
+                popup.ShowCandidates(items, x, y, h, sel, engine.PopupLayout, engine.PopupSmart));
         };
 
         app.Exit += (_, _) => engine.SaveLearnedNow();

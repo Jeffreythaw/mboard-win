@@ -14,6 +14,13 @@ public sealed class MBoardSettings
     [JsonPropertyName("engineeringDictionary")] public bool EngineeringDictionary { get; set; } = true;
     /// <summary>Temporary English word while in Myanmar mode via Alt+Shift+Space (Mac <c>mixedTyping</c>, default on).</summary>
     [JsonPropertyName("mixedTyping")] public bool MixedTyping { get; set; } = true;
+    /// <summary>
+    /// Suggestion bar layout: <c>Horizontal</c> (default, Mac compact bar) or <c>Vertical</c>.
+    /// Multi-line rewrite / grammar / action rows always use vertical regardless of this setting.
+    /// </summary>
+    [JsonPropertyName("popupLayout")] public string PopupLayout { get; set; } = "Horizontal";
+    /// <summary>Stable X + flip-above hysteresis near the caret (Mac <c>popupSmart</c>, default on).</summary>
+    [JsonPropertyName("popupSmart")] public bool PopupSmart { get; set; } = true;
     [JsonPropertyName("checkForUpdates")] public bool CheckForUpdates { get; set; } = true;
     /// <summary>Non-browser apps the user allowed for AI Rewrite (browsers are asked once per session).</summary>
     [JsonPropertyName("rewriteConfirmedApps")] public List<string> RewriteConfirmedApps { get; set; } = new();

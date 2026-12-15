@@ -123,20 +123,56 @@ private:
 
 } // namespace
 
+// Reject Excel denormal / off-screen / absurd heights (Mac caretScreenRect.usable).
+static bool CaretRectUsable(const RECT& rc) {
+    int h = rc.bottom - rc.top;
+    if (h < 4 || h > 120) return false;
+    if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0) return false;
+    POINT mid = { (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2 };
+    HMONITOR mon = MonitorFromPoint(mid, MONITOR_DEFAULTTONULL);
+    return mon != nullptr;
+}
+
+static void ApplyCaretRect(IpcKeyRequest& req, const RECT& rc) {
+    req.caretX = rc.left;
+    req.caretY = rc.bottom;
+    int h = rc.bottom - rc.top;
+    req.caretHeight = h > 0 ? h : 20;
+}
+
+// Span caret + composition when both are nearby; prefer composition when far (stale Chromium).
+static RECT AnchorCaret(const RECT& caret, const RECT& composition) {
+    int caretH = caret.bottom - caret.top;
+    int compH = composition.bottom - composition.top;
+    int lines = caretH > compH ? caretH : compH;
+    int apartTop = composition.top - caret.bottom;
+    int apartBot = caret.top - composition.bottom;
+    int apart = apartTop > apartBot ? apartTop : apartBot;
+    if (apart > 3 * lines) return composition;
+    RECT out = caret;
+    out.top = caret.top < composition.top ? caret.top : composition.top;
+    out.bottom = caret.bottom > composition.bottom ? caret.bottom : composition.bottom;
+    return out;
+}
+
 void FillCaretFromGuiThread(IpcKeyRequest& req) {
     GUITHREADINFO gti = {};
     gti.cbSize = sizeof(gti);
     HWND fg = GetForegroundWindow();
     DWORD tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
     if (GetGUIThreadInfo(tid, &gti) && gti.hwndCaret) {
-        POINT pt = { gti.rcCaret.left, gti.rcCaret.bottom };
-        ClientToScreen(gti.hwndCaret, &pt);
-        req.caretX = pt.x;
-        req.caretY = pt.y;
-        int h = gti.rcCaret.bottom - gti.rcCaret.top;
-        req.caretHeight = h > 0 ? h : 20;
+        RECT rc = gti.rcCaret;
+        POINT tl = { rc.left, rc.top };
+        POINT br = { rc.right, rc.bottom };
+        ClientToScreen(gti.hwndCaret, &tl);
+        ClientToScreen(gti.hwndCaret, &br);
+        rc.left = tl.x; rc.top = tl.y; rc.right = br.x; rc.bottom = br.y;
+        if (CaretRectUsable(rc)) {
+            ApplyCaretRect(req, rc);
+            return;
+        }
     }
-    // Otherwise leave 0,0: the server falls back to the mouse position.
+    // Otherwise leave 0,0: the server falls back to last-good / mouse.
 }
 
 MBoardTextService::MBoardTextService() { InterlockedIncrement(&g_dllRefCount); }
@@ -344,33 +380,49 @@ STDMETHODIMP MBoardTextService::OnCompositionTerminated(TfEditCookie, ITfComposi
 }
 
 void MBoardTextService::FillCaretRect(TfEditCookie ec, ITfContext* pic, IpcKeyRequest& req) {
-    ITfRange* range = nullptr;
-    if (_composition) {
-        _composition->GetRange(&range);
-    } else {
-        TF_SELECTION sel = {};
-        ULONG fetched = 0;
-        if (SUCCEEDED(pic->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched == 1)
-            range = sel.range; // owned reference
+    ITfContextView* view = nullptr;
+    if (FAILED(pic->GetActiveView(&view)) || !view) {
+        FillCaretFromGuiThread(req);
+        return;
     }
 
-    bool filled = false;
-    if (range) {
-        ITfContextView* view = nullptr;
-        if (SUCCEEDED(pic->GetActiveView(&view)) && view) {
-            RECT rc = {};
-            BOOL clipped = FALSE;
-            if (SUCCEEDED(view->GetTextExt(ec, range, &rc, &clipped)) && (rc.bottom > rc.top || rc.left != 0 || rc.top != 0)) {
-                req.caretX = rc.left;
-                req.caretY = rc.bottom;
-                req.caretHeight = rc.bottom > rc.top ? rc.bottom - rc.top : 20;
-                filled = true;
-            }
-            view->Release();
-        }
-        range->Release();
+    RECT selRc = {};
+    bool haveSel = false;
+    TF_SELECTION sel = {};
+    ULONG fetched = 0;
+    if (SUCCEEDED(pic->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched == 1 && sel.range) {
+        BOOL clipped = FALSE;
+        if (SUCCEEDED(view->GetTextExt(ec, sel.range, &selRc, &clipped)) && CaretRectUsable(selRc))
+            haveSel = true;
+        sel.range->Release();
     }
-    if (!filled) FillCaretFromGuiThread(req);
+
+    RECT compRc = {};
+    bool haveComp = false;
+    if (_composition) {
+        ITfRange* range = nullptr;
+        if (SUCCEEDED(_composition->GetRange(&range)) && range) {
+            BOOL clipped = FALSE;
+            if (SUCCEEDED(view->GetTextExt(ec, range, &compRc, &clipped)) && CaretRectUsable(compRc))
+                haveComp = true;
+            range->Release();
+        }
+    }
+    view->Release();
+
+    if (haveSel && haveComp) {
+        ApplyCaretRect(req, AnchorCaret(selRc, compRc));
+        return;
+    }
+    if (haveComp) {
+        ApplyCaretRect(req, compRc);
+        return;
+    }
+    if (haveSel) {
+        ApplyCaretRect(req, selRc);
+        return;
+    }
+    FillCaretFromGuiThread(req);
 }
 
 void MBoardTextService::SetMarkedAttribute(TfEditCookie ec, ITfContext* pic, ITfRange* range, bool on) {
