@@ -98,11 +98,29 @@ public static class Program
         popupLayoutItem.CheckedChanged += (_, _) =>
             engine.PopupLayout = popupLayoutItem.Checked ? "Horizontal" : "Vertical";
 
-        var rewriteItem = new ToolStripMenuItem("✦ AI Rewrite (Ctrl+Alt+R)") { Checked = engine.RewriteEnabled, CheckOnClick = true };
-        rewriteItem.CheckedChanged += (_, _) => engine.RewriteEnabled = rewriteItem.Checked;
+        var aiWritingItem = new ToolStripMenuItem("AI Writing… (Ctrl+Alt+R)") { Checked = engine.RewriteEnabled, CheckOnClick = true };
+        aiWritingItem.CheckedChanged += (_, _) => engine.RewriteEnabled = aiWritingItem.Checked;
 
         var localTranslateItem = new ToolStripMenuItem("Local Translate… (Ctrl+Alt+L)");
         localTranslateItem.Click += (_, _) => engine.RequestLocalTranslate();
+
+        var cloudRewriteItem = new ToolStripMenuItem("Cloud AI Rewrite (Gemini)…");
+        cloudRewriteItem.Click += (_, _) =>
+        {
+            System.Windows.Forms.MessageBox.Show(
+                "Cloud AI Rewrite is optional and off the default path.\n\n"
+                + "1. Tray → Configure AI Key… (stores keys in Credential Manager)\n"
+                + "2. Select text in an allowed app\n"
+                + "3. Choose this menu item again after configuring keys, or keep using Ctrl+Alt+R for on-device AI Writing.\n\n"
+                + "Ctrl+Alt+R always opens the local AI Writing panel (Qwen / Ollama), never Gemini.",
+                "MBoard — Cloud AI Rewrite",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            if (!engine.AI.IsEnabled)
+            {
+                ConfigureAiKeys(engine);
+            }
+        };
 
         var grammarItem = new ToolStripMenuItem("✦ Auto Grammar") { Checked = engine.AutoGrammarEnabled, CheckOnClick = true };
         grammarItem.CheckedChanged += (_, _) => engine.AutoGrammarEnabled = grammarItem.Checked;
@@ -114,11 +132,130 @@ public static class Program
         rewriteSettings.Click += (_, _) => OpenFile(engine.RewriteConfigPath);
 
         bool downloadingLocalModel = false;
+        bool downloadingRewriteModel = false;
         var localModelsRoot = new ToolStripMenuItem("Local Models");
+
+        async Task StartRewriteDownloadAsync()
+        {
+            if (downloadingRewriteModel) return;
+            if (!LocalRewrite.HelperExists)
+            {
+                System.Windows.Forms.MessageBox.Show(LocalRewrite.HelperMissingMessage, "MBoard",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            downloadingRewriteModel = true;
+            KeyboardEngine.IsDownloadingRewriteModel = true;
+            RebuildLocalModelsMenu();
+            tray.ShowBalloonTip(4000, "MBoard", "Downloading Qwen 4B (SHA-checked, ~2.5 GB)…", ToolTipIcon.Info);
+            try
+            {
+                await LocalRewrite.DownloadAsync();
+                tray.ShowBalloonTip(5000, "MBoard", "Qwen 4B ready offline for AI Writing.", ToolTipIcon.Info);
+            }
+            catch (Exception ex)
+            {
+                System.Windows.Forms.MessageBox.Show(
+                    ex.Message + "\n\nNo cloud rewrite was used. Your existing install was not changed.",
+                    "Could not download Qwen 4B",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                downloadingRewriteModel = false;
+                KeyboardEngine.IsDownloadingRewriteModel = false;
+                RebuildLocalModelsMenu();
+            }
+        }
+
+        engine.RewriteSetupRequested += download =>
+        {
+            if (download)
+                _ = StartRewriteDownloadAsync();
+        };
 
         void RebuildLocalModelsMenu()
         {
             localModelsRoot.DropDownItems.Clear();
+
+            // --- AI Writing / Qwen ---
+            string rewriteHeader;
+            if (downloadingRewriteModel)
+            {
+                var pct = LocalRewrite.DownloadProgress is double p ? $" ({(int)(p * 100)}%)" : "";
+                rewriteHeader = "Downloading Qwen 4B…" + pct;
+            }
+            else if (LocalRewrite.QwenReady)
+                rewriteHeader = "AI Writing: Qwen 4B · Ready offline";
+            else if (LocalRewrite.OllamaSeen)
+                rewriteHeader = "AI Writing: Ollama · Ready";
+            else if (!LocalRewrite.HelperExists)
+                rewriteHeader = "AI Writing — rewrite helper not installed";
+            else
+                rewriteHeader = "AI Writing: Qwen 4B · 2.5 GB";
+            localModelsRoot.DropDownItems.Add(new ToolStripMenuItem(rewriteHeader) { Enabled = false });
+
+            if (!downloadingRewriteModel && LocalRewrite.HelperExists)
+            {
+                if (LocalRewrite.ModelReady)
+                {
+                    var removeQwen = new ToolStripMenuItem("Remove Qwen 4B Download");
+                    removeQwen.Click += (_, _) =>
+                    {
+                        var answer = System.Windows.Forms.MessageBox.Show(
+                            "Remove downloaded Qwen 4B?\n\nAI Writing will use Ollama if it is running, otherwise it will ask you to set it up again. Keyboard and cloud AI settings stay unchanged.",
+                            "MBoard", MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
+                        if (answer != DialogResult.OK) return;
+                        try { LocalRewrite.RemoveDownload(); }
+                        catch (Exception ex)
+                        {
+                            System.Windows.Forms.MessageBox.Show(ex.Message, "Could not remove download",
+                                MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                        RebuildLocalModelsMenu();
+                    };
+                    localModelsRoot.DropDownItems.Add(removeQwen);
+                }
+                else
+                {
+                    var downloadQwen = new ToolStripMenuItem("Download Qwen 4B for AI Writing (2.5 GB)");
+                    downloadQwen.Click += async (_, _) => await StartRewriteDownloadAsync();
+                    localModelsRoot.DropDownItems.Add(downloadQwen);
+                }
+            }
+
+            var setupWriting = new ToolStripMenuItem("Set Up AI Writing…");
+            setupWriting.Click += async (_, _) =>
+            {
+                var ollama = await LocalRewrite.OllamaReachableAsync();
+                LocalRewrite.OllamaSeen = ollama;
+                var qwenText = !LocalRewrite.HelperExists ? "Engine missing from this MBoard build"
+                    : LocalRewrite.QwenReady ? "Ready offline"
+                    : downloadingRewriteModel ? "Download in progress"
+                    : "Not downloaded (2.5 GB)";
+                var body =
+                    "AI Writing (Improve, Adjust Tone, Reply) runs only on this PC:\n\n"
+                    + "• Qwen 4B via bundled llama.cpp helper — " + qwenText + "\n"
+                    + "• Ollama (qwen3:4b-instruct-2507-q4_K_M) — " + (ollama ? "Ready" : "Not detected on 127.0.0.1:11434") + "\n\n"
+                    + LocalRewrite.LicenseNotice;
+                if (LocalRewrite.HelperExists && !LocalRewrite.QwenReady && !downloadingRewriteModel)
+                {
+                    var answer = System.Windows.Forms.MessageBox.Show(
+                        body + "\n\nDownload Qwen 4B now?",
+                        "Set Up AI Writing", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                    if (answer == DialogResult.Yes) await StartRewriteDownloadAsync();
+                }
+                else
+                {
+                    System.Windows.Forms.MessageBox.Show(body, "AI Writing", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                RebuildLocalModelsMenu();
+            };
+            localModelsRoot.DropDownItems.Add(setupWriting);
+
+            localModelsRoot.DropDownItems.Add(new ToolStripSeparator());
+
+            // --- Myanmar Translator ---
             var ready = LocalTranslation.Ready;
             var header = downloadingLocalModel
                 ? "Downloading Myanmar Translator…"
@@ -133,7 +270,7 @@ public static class Program
             {
                 if (ready)
                 {
-                    var remove = new ToolStripMenuItem("Remove Download");
+                    var remove = new ToolStripMenuItem("Remove Myanmar Translator Download");
                     remove.Click += (_, _) =>
                     {
                         var answer = System.Windows.Forms.MessageBox.Show(
@@ -207,6 +344,11 @@ public static class Program
             localModelsRoot.DropDownItems.Add(openFolder);
         }
         RebuildLocalModelsMenu();
+        _ = Task.Run(async () =>
+        {
+            LocalRewrite.OllamaSeen = await LocalRewrite.OllamaReachableAsync();
+            try { tray.ContextMenuStrip?.Invoke(RebuildLocalModelsMenu); } catch { }
+        });
 
         var clearItem = new ToolStripMenuItem("Clear Learned Words…");
         clearItem.Click += (_, _) =>
@@ -349,9 +491,10 @@ public static class Program
         menu.Items.Add(mixedItem);
         menu.Items.Add(popupLayoutItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(rewriteItem);
+        menu.Items.Add(aiWritingItem);
         menu.Items.Add(localTranslateItem);
         menu.Items.Add(localModelsRoot);
+        menu.Items.Add(cloudRewriteItem);
         menu.Items.Add(grammarItem);
         menu.Items.Add(aiConfigItem);
         menu.Items.Add(rewriteSettings);
@@ -367,7 +510,7 @@ public static class Program
         {
             // rewrite-config.json may have been edited by hand.
             grammarItem.Checked = engine.AutoGrammarEnabled;
-            rewriteItem.Checked = engine.RewriteEnabled;
+            aiWritingItem.Checked = engine.RewriteEnabled;
             RebuildLocalModelsMenu();
         };
         tray.ContextMenuStrip = menu;

@@ -578,7 +578,7 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     Check("learned-words.json written", File.Exists(Path.Combine(tmp, "learned-words.json")));
     doc = "";
 
-    // AI Rewrite (simulated model)
+    // Optional cloud AI Rewrite (simulated model) — not the default Ctrl+Alt+R path
     Key(0x20);
     doc = "";
     string? lastPrompt = null;
@@ -588,35 +588,131 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
         return Task.FromResult<(string?, AISuggester.AIFailure)>(
             ("{\"friendly\":\"Can you send the quotation for {N1} units tomorrow?\",\"professional\":\"Could you please send the quotation for {N1} units tomorrow?\",\"brief\":\"Send quotation for {N1} units tomorrow?\",\"source_lang\":\"en\"}", AISuggester.AIFailure.None));
     };
+    KeyEventResponse CloudR()
+    {
+        int n = 1000;
+        var before = doc.Length > n ? doc[^n..] : doc;
+        var r = eng.StartCloudRewrite(new KeyEventRequest
+        {
+            VkCode = (int)'R', Ctrl = true, Alt = true, App = "notepad.exe",
+            Before = before, BeforeIsStart = before.Length == doc.Length,
+            Selection = selection.Length > 0 ? selection : null,
+        });
+        var commit = r.CommitText ?? "";
+        if (r.ReplaceBefore is string rb)
+        {
+            if (marked.Length > 0) { doc += marked; marked = ""; }
+            if (doc.EndsWith(rb, StringComparison.Ordinal)) doc = doc[..^rb.Length] + commit;
+        }
+        else if (r.ExpectSelection is string es)
+        {
+            if (selection == es) { doc = doc[..^selection.Length] + commit; selection = ""; }
+        }
+        else doc += commit;
+        marked = r.MarkedText ?? "";
+        return r;
+    }
     doc = "Hi team\ncan u send quotation for 25 units tmr ";
-    Key('R', ctrl: true, alt: true);
+    CloudR();
     var confirm = Shown();
-    Check($"rewrite asks to confirm app -> {confirm.FirstOrDefault().Title}", confirm.Count > 0 && confirm[0].ActionId == "confirm-app");
+    Check($"cloud rewrite asks to confirm app -> {confirm.FirstOrDefault().Title}", confirm.Count > 0 && confirm[0].ActionId == "confirm-app");
     Key(0x09); // confirm
     for (int w = 0; w < 50 && !Shown().Any(x => x.Kind == CandidateKind.RewriteVariant); w++) Thread.Sleep(20);
     var variants = Shown();
-    Check($"rewrite shows variants -> {variants.Count}", variants.Count == 3 && variants[1].Label == "Professional");
+    Check($"cloud rewrite shows variants -> {variants.Count}", variants.Count == 3 && variants[1].Label == "Professional");
     Check("prompt masked the number (25 never sent)", lastPrompt is not null && !lastPrompt.Contains("25") && lastPrompt.Contains("{N1}"));
     Key(0x28); Key(0x0D); // Professional
-    Check($"rewrite replaces draft only -> '{doc}'", doc == "Hi team\nCould you please send the quotation for 25 units tomorrow? ");
+    Check($"cloud rewrite replaces draft only -> '{doc}'", doc == "Hi team\nCould you please send the quotation for 25 units tomorrow? ");
     Key('Z', ctrl: true, alt: true);
     Check($"Ctrl+Alt+Z undoes rewrite -> '{doc}'", doc == "Hi team\ncan u send quotation for 25 units tmr ");
-    Key('R', ctrl: true, alt: true);
+    CloudR();
     for (int w = 0; w < 50 && !Shown().Any(x => x.Kind == CandidateKind.RewriteVariant); w++) Thread.Sleep(20);
     Check("app confirmed once (no second prompt)", Shown().Any(x => x.Kind == CandidateKind.RewriteVariant));
     Key(0x1B);
     doc = "card 4111 1111 1111 1111";
-    Key('R', ctrl: true, alt: true);
-    Check($"rewrite refuses secrets -> {Shown().FirstOrDefault().Title}", Shown().FirstOrDefault().Title?.Contains("secret") == true);
+    Key('R', ctrl: true, alt: true); // local AI Writing also refuses secrets
+    Check($"AI Writing refuses secrets -> {Shown().FirstOrDefault().Title}", Shown().FirstOrDefault().Title?.Contains("secret") == true);
     Key(0x1B);
     selection = "pls chk";
     doc = "note: pls chk";
     eng.GenerateOverride = (p, ct) => Task.FromResult<(string?, AISuggester.AIFailure)>(("{\"friendly\":\"Please check!\",\"professional\":\"Please check.\",\"brief\":\"Check pls\",\"source_lang\":\"en\"}", AISuggester.AIFailure.None));
-    Key('R', ctrl: true, alt: true);
+    CloudR();
     for (int w = 0; w < 50 && !Shown().Any(x => x.Kind == CandidateKind.RewriteVariant); w++) Thread.Sleep(20);
     Key(0x09);
-    Check($"rewrite replaces selection -> '{doc}'", doc == "note: Please check!");
+    Check($"cloud rewrite replaces selection -> '{doc}'", doc == "note: Please check!");
     selection = "";
+
+    // AI Writing panel (Ctrl+Alt+R) — local stubs, no multi-GB model
+    {
+        var prevQwen = LocalRewrite.QwenReadyOverride;
+        var prevRun = LocalRewrite.RunQwenOverride;
+        var prevOllama = LocalRewrite.OllamaReachableOverride;
+        var prevForced = LocalRewrite.ForcedEngineOverride;
+        try
+        {
+            LocalRewrite.OllamaSeen = false;
+            LocalRewrite.OllamaReachableOverride = _ => Task.FromResult(false);
+            LocalRewrite.QwenReadyOverride = () => true;
+            LocalRewrite.ForcedEngineOverride = () => "qwen";
+            // Override returns the JSON field value directly (not a full helper transcript).
+            LocalRewrite.RunQwenOverride = (_, _, _, _, _) =>
+                Task.FromResult("Please send the quotation tomorrow.");
+
+            doc = "pls send quotation tmr";
+            Key('R', ctrl: true, alt: true);
+            // app already confirmed above
+            var panel = Shown();
+            Check("Ctrl+Alt+R opens Improve tab -> " + (panel.Count == 0 ? "empty" : panel[0].Title),
+                panel.Any(p => p.Title.Contains("Improve", StringComparison.Ordinal) && p.ActionId == "writing-noop"));
+            Check("panel lists Check Grammar",
+                panel.Any(p => p.ActionId == "writing-pick-0" && p.Title.Contains("Check Grammar")));
+
+            Key(0x31); // digit 1 → Check Grammar
+            for (int w = 0; w < 50 && !Shown().Any(x => x.Kind == CandidateKind.RewriteVariant); w++) Thread.Sleep(20);
+            var aw = Shown();
+            Check("AI Writing shows local result -> " + (aw.Count == 0 ? "empty" : string.Join(" | ", aw.Select(x => x.Kind + ":" + x.Title))),
+                aw.Any(x => x.Kind == CandidateKind.RewriteVariant && x.Title.Contains("Please send")));
+            Check("AI Writing offers More options", aw.Any(x => x.ActionId == "local-back"));
+            Key(0x1B);
+
+            // Setup row when no engine ready
+            LocalRewrite.QwenReadyOverride = () => false;
+            LocalRewrite.OllamaSeen = false;
+            doc = "hello world";
+            Key('R', ctrl: true, alt: true);
+            var setup = Shown();
+            Check("setup offers Qwen download -> " + (setup.Count == 0 ? "empty" : string.Join(" | ", setup.Select(p => p.ActionId))),
+                setup.Any(p => p.ActionId == "writing-setup-download"));
+            Key(0x27); // → Translate tab (setup must not block Translate)
+            var trTab = Shown();
+            Check("Translate tab ignores rewrite setup -> " + (trTab.Count == 0 ? "empty" : trTab.Last().Title),
+                trTab.Any(p => p.ActionId == "writing-pick-0" && p.Title.Contains("Auto")));
+            Key(0x1B);
+
+            // Fact block via LocalEditCheck on reworded path
+            LocalRewrite.QwenReadyOverride = () => true;
+            LocalRewrite.RunQwenOverride = (_, _, _, _, _) => Task.FromResult("Please confirm tomorrow at 3:30 p.m.");
+            doc = "Confirm tomorrow at 2:30 p.m.";
+            Key('R', ctrl: true, alt: true);
+            Key(0x33); // Elevate (reworded) — index 2 on Improve
+            for (int w = 0; w < 50 && Shown().All(s => s.ActionId != "local-back" && s.Kind != CandidateKind.RewriteVariant); w++)
+                Thread.Sleep(20);
+            var blocked = Shown();
+            Check("LocalEditCheck blocks changed time -> " + (blocked.Count == 0 ? "empty" : blocked[0].Title),
+                blocked.Any(s => s.Title.Contains("number", StringComparison.OrdinalIgnoreCase)
+                    || s.Title.Contains("weekday", StringComparison.OrdinalIgnoreCase)
+                    || s.Title.Contains(LocalEditCheck.ChangedFactMessage)));
+            Key(0x1B);
+        }
+        finally
+        {
+            LocalRewrite.QwenReadyOverride = prevQwen;
+            LocalRewrite.RunQwenOverride = prevRun;
+            LocalRewrite.OllamaReachableOverride = prevOllama;
+            LocalRewrite.ForcedEngineOverride = prevForced;
+            LocalRewrite.OllamaSeen = false;
+        }
+    }
 
     // Auto Grammar (opt-in): idle → poke → read → AI → poke → verified replace
     var cfgPath = Path.Combine(tmp, "rewrite-config.json");
@@ -1361,12 +1457,86 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     if (ltFails == 0) Console.WriteLine("Local Translate fixtures PASSED!");
 }
 
+// AI Writing options + LocalEditCheck assess (Mac LocalWritingActionTests / LocalEditCheckTests)
+{
+    int awFails = 0;
+    void CheckAw(string name, bool ok)
+    {
+        if (!ok) { Console.WriteLine($"FAIL {name}"); awFails++; fails++; }
+        else Console.WriteLine($"PASS {name}");
+    }
+
+    CheckAw("tab titles", LocalWritingActions.AllTabs.Select(t => t.Title()).SequenceEqual(
+        new[] { "Improve", "Translate", "Adjust Tone", "Reply" }));
+    CheckAw("improve options", LocalWritingTab.Improve.Actions().Select(a => a.Title()).SequenceEqual(
+        new[] { "Check Grammar", "Quick Improvement", "Elevate", "Expand", "More Clarity", "More Concise" }));
+    CheckAw("tone options", LocalWritingTab.Tone.Actions().Select(a => a.Title()).SequenceEqual(
+        new[] { "Professional", "Friendly", "Casual", "Polite", "Confident" }));
+    CheckAw("reply options", LocalWritingTab.Reply.Actions().Select(a => a.Title()).SequenceEqual(
+        new[] { "Positive", "Neutral", "Decline" }));
+    CheckAw("at most 6 per tab", LocalWritingActions.AllTabs.All(t => t.Actions().Count <= 6));
+    CheckAw("strict options",
+        new[] { LocalWritingAction.Grammar, LocalWritingAction.Quick, LocalWritingAction.Clarity, LocalWritingAction.Concise }
+            .Select(a => a.Check()).SequenceEqual(new[]
+            {
+                LocalWritingCheck.Grammar, LocalWritingCheck.Faithful, LocalWritingCheck.Faithful, LocalWritingCheck.Faithful,
+            }));
+    CheckAw("rewording options",
+        new[]
+        {
+            LocalWritingAction.Elevate, LocalWritingAction.Expand, LocalWritingAction.Professional,
+            LocalWritingAction.Friendly, LocalWritingAction.Casual, LocalWritingAction.Polite, LocalWritingAction.Confident,
+        }.All(a => a.Check() == LocalWritingCheck.Reworded));
+    CheckAw("reply check",
+        new[] { LocalWritingAction.ReplyPositive, LocalWritingAction.ReplyNeutral, LocalWritingAction.ReplyDecline }
+            .All(a => a.Check() == LocalWritingCheck.Reply));
+    CheckAw("translation targets",
+        LocalWritingAction.TranslateEnglish.TranslationTarget() == "en"
+        && LocalWritingAction.TranslateMyanmar.TranslationTarget() == "my"
+        && LocalWritingAction.TranslateAuto.TranslationTarget() is null);
+    CheckAw("strict prompt forbids additions", LocalWritingAction.Concise.SystemPrompt().Contains("Do not add ideas"));
+    CheckAw("expand prompt allows wording", !LocalWritingAction.Expand.SystemPrompt().Contains("Do not add ideas"));
+
+    CheckAw("faithful flags invented word",
+        LocalEditCheck.Assess("what the are you donut slike think,", "Do you think donuts are tasty?", LocalWritingCheck.Faithful)
+            is LocalEditCheck.Verdict.Warn w1 && w1.Messages.SequenceEqual(new[] { "⚠ Check: added “tasty”" }));
+    CheckAw("reworded allows new wording",
+        LocalEditCheck.Assess("Confirm tomorrow at 2:30 p.m.", "Could you please confirm tomorrow at 2:30 p.m.?", LocalWritingCheck.Reworded)
+            is LocalEditCheck.Verdict.Ok);
+    CheckAw("reworded blocks changed time",
+        LocalEditCheck.Assess("Confirm tomorrow at 2:30 p.m.", "Please confirm tomorrow at 3:30 p.m.", LocalWritingCheck.Reworded)
+            is LocalEditCheck.Verdict.Block b1 && b1.Message == LocalEditCheck.ChangedFactMessage);
+    CheckAw("reworded warns dropped not",
+        LocalEditCheck.Assess("Delivery is not confirmed.", "Delivery is confirmed.", LocalWritingCheck.Reworded)
+            is LocalEditCheck.Verdict.Warn w2 && w2.Messages[0].Contains("negation"));
+    CheckAw("reply may drop facts",
+        LocalEditCheck.Assess("Can you come Monday at 2:30 p.m.?", "Sure, see you then.", LocalWritingCheck.Reply)
+            is LocalEditCheck.Verdict.Ok);
+    CheckAw("reply blocks invented time",
+        LocalEditCheck.Assess("Can you come tomorrow?", "Yes, I can come at 4 p.m.", LocalWritingCheck.Reply)
+            is LocalEditCheck.Verdict.Block);
+    CheckAw("number change blocked",
+        LocalEditCheck.Assess("Quote is SGD 12,500 for AHU-3.", "Quote is SGD 12,000 for AHU-3.", rewrite: true)
+            is LocalEditCheck.Verdict.Block);
+    CheckAw("grammar qualifier blocked",
+        LocalEditCheck.Assess("Delivery is not confirmed yet.", "Delivery is confirmed.", rewrite: false)
+            is LocalEditCheck.Verdict.Block b2 && b2.Message == LocalEditCheck.ChangedQualifierMessage);
+    CheckAw("qwen model URL allow",
+        LocalRewrite.IsAllowedModelUrl(
+            "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"));
+    CheckAw("qwen model URL block http",
+        !LocalRewrite.IsAllowedModelUrl(
+            "http://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"));
+
+    if (awFails == 0) Console.WriteLine("AI Writing option / LocalEditCheck fixtures PASSED!");
+}
+
 if (fails > 0)
 {
     Console.Error.WriteLine($"{fails} test(s) failed.");
     return 1;
 }
-Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement + privacy + signed-updater + local-translate tests PASSED!");
+Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement + privacy + signed-updater + local-translate + ai-writing tests PASSED!");
 return 0;
 
 sealed class StubHttpHandler : System.Net.Http.HttpMessageHandler
