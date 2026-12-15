@@ -3,6 +3,70 @@
 #include "Guids.h"
 #include "IpcClient.h"
 
+#include <inputscope.h>
+#include <oleauto.h>
+
+#ifndef ES_PASSWORD
+#define ES_PASSWORD 0x0020L
+#endif
+#ifndef EM_GETPASSWORDCHAR
+#define EM_GETPASSWORDCHAR 0x00D2
+#endif
+
+namespace {
+
+// HWND password heuristics: classic Edit ES_PASSWORD, EM_GETPASSWORDCHAR, WPF PasswordBox class.
+bool IsPasswordHwnd(HWND hwnd) {
+    for (int depth = 0; hwnd && depth < 5; depth++, hwnd = GetParent(hwnd)) {
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (style & ES_PASSWORD) return true;
+        if (SendMessageW(hwnd, EM_GETPASSWORDCHAR, 0, 0) != 0) return true;
+        wchar_t cls[256] = {};
+        if (GetClassNameW(hwnd, cls, 256) > 0) {
+            if (_wcsicmp(cls, L"PasswordBox") == 0) return true;
+            if (wcsstr(cls, L"Password") != nullptr || wcsstr(cls, L"password") != nullptr) return true;
+        }
+    }
+    return false;
+}
+
+bool InputScopeIsPassword(ITfContext* pic, TfEditCookie ec) {
+    if (!pic) return false;
+    ITfReadOnlyProperty* prop = nullptr;
+    if (FAILED(pic->GetAppProperty(GUID_PROP_INPUTSCOPE, &prop)) || !prop) return false;
+    bool secure = false;
+    TF_SELECTION sel = {};
+    ULONG fetched = 0;
+    if (SUCCEEDED(pic->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched == 1 && sel.range) {
+        VARIANT var;
+        VariantInit(&var);
+        if (SUCCEEDED(prop->GetValue(ec, sel.range, &var)) && var.vt == VT_UNKNOWN && var.punkVal) {
+            ITfInputScope* scope = nullptr;
+            if (SUCCEEDED(var.punkVal->QueryInterface(IID_ITfInputScope, (void**)&scope)) && scope) {
+                InputScope* scopes = nullptr;
+                UINT count = 0;
+                if (SUCCEEDED(scope->GetInputScopes(&scopes, &count)) && scopes && count > 0) {
+                    for (UINT i = 0; i < count; i++) {
+                        InputScope s = scopes[i];
+                        if (s == IS_PASSWORD || s == IS_PASSWORD_NUMERIC || s == IS_PRIVATE_TEXT) {
+                            secure = true;
+                            break;
+                        }
+                    }
+                    CoTaskMemFree(scopes);
+                }
+                scope->Release();
+            }
+        }
+        VariantClear(&var);
+        sel.range->Release();
+    }
+    prop->Release();
+    return secure;
+}
+
+} // namespace (password helpers)
+
 namespace {
 
 bool IsModifierKey(WPARAM vk) {
@@ -61,12 +125,21 @@ public:
         : EditSessionBase(svc, ctx), _req(req) {}
 
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
+        _req.secureField = _svc->IsSecureField(ec, _ctx);
         _svc->FillCaretRect(ec, _ctx, _req);
-        // Ctrl+Alt hotkeys (Rewrite / undo) and server pokes (Auto Grammar) need the whole paragraph.
-        bool wide = (_req.ctrl && _req.alt) || _req.vkCode == MBOARD_VK_CANDIDATE_CLICK;
-        _svc->FillTextContext(ec, _ctx, _req, wide);
+        // Never read document text from a password field. Otherwise Ctrl+Alt hotkeys /
+        // Auto Grammar pokes need the paragraph around the caret.
+        if (!_req.secureField) {
+            bool wide = (_req.ctrl && _req.alt) || _req.vkCode == MBOARD_VK_CANDIDATE_CLICK;
+            _svc->FillTextContext(ec, _ctx, _req, wide);
+        }
         response = IpcClient::Send(_req);
         if (!response.ok) return S_OK;
+        if (_req.secureField) {
+            // Drop any leftover composition; do not insert engine text into the password field.
+            if (_svc->HasComposition()) _svc->EndCompositionKeepingText(ec);
+            return S_OK;
+        }
         if (NeedsEdit(response, _svc->HasComposition()))
             _svc->ApplyEdit(ec, _ctx, response);
         return S_OK;
@@ -342,10 +415,11 @@ STDMETHODIMP MBoardTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
     }
 
     if (!done) {
-        // No synchronous document lock: use the window caret, then apply asynchronously.
+        // No synchronous document lock: HWND password heuristic only (no TSF input scope).
+        req.secureField = IsPasswordHwnd(GetFocus());
         FillCaretFromGuiThread(req);
         resp = IpcClient::Send(req);
-        if (resp.ok && pic && KeyEditSession::NeedsEdit(resp, _composition != nullptr)) {
+        if (resp.ok && !req.secureField && pic && KeyEditSession::NeedsEdit(resp, _composition != nullptr)) {
             auto* apply = new ApplyEditSession(this, pic, resp);
             HRESULT hrSession = S_OK;
             pic->RequestEditSession(_clientId, apply, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
@@ -551,6 +625,12 @@ bool MBoardTextService::ApplyVerifiedReplace(TfEditCookie ec, ITfContext* pic, c
     }
     sel.range->Release();
     return done; // when the text changed meanwhile nothing is inserted (never a blind insert)
+}
+
+bool MBoardTextService::IsSecureField(TfEditCookie ec, ITfContext* pic) const {
+    if (IsPasswordHwnd(GetFocus())) return true;
+    if (InputScopeIsPassword(pic, ec)) return true;
+    return false;
 }
 
 void MBoardTextService::FillTextContext(TfEditCookie ec, ITfContext* pic, IpcKeyRequest& req, bool wide) {

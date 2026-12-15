@@ -73,20 +73,24 @@ public sealed class SuggestionEngine
 
     // ---------------- learning
 
-    public void RecordBigram(string? previous, string current) => Bigrams.Record(previous, current);
+    public void RecordBigram(string? previous, string current)
+    {
+        if (!LearningPrivacy.MayLearn(current)) return;
+        if (previous is not null && !LearningPrivacy.MayLearn(previous)) previous = null;
+        Bigrams.Record(previous, current);
+    }
 
     public void RecordWord(string word, bool isBurmese, string? previous, bool typed)
     {
-        if (string.IsNullOrWhiteSpace(word)) return;
+        if (!LearningPrivacy.MayLearnWord(word, isBurmese)) return;
+        if (previous is not null && !LearningPrivacy.MayLearn(previous)) previous = null;
         if (isBurmese)
         {
-            if (!word.All(c => Completions.IsMyanmar(c)) || Completions.ScalarCount(word) > 48) return;
             Learned.Record(word, WordLanguage.Burmese, previous, typed);
         }
         else
         {
             var w = word.Trim();
-            if (w.Length < 2 || !w.All(c => Completions.IsAsciiLetter(c) || c == '\'')) return;
             bool intentionalCase = w != w.ToLowerInvariant() && !(w.Length > 1 && w == w.ToUpperInvariant())
                                    && !(char.IsUpper(w[0]) && w[1..] == w[1..].ToLowerInvariant());
             Learned.Record(w, WordLanguage.English, previous, typed, intentionalCase);

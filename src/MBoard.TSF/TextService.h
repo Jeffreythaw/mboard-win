@@ -54,6 +54,8 @@ public:
     void ApplyEdit(TfEditCookie ec, ITfContext* pic, const IpcKeyResponse& resp);
     void FillCaretRect(TfEditCookie ec, ITfContext* pic, IpcKeyRequest& req);
     void FillTextContext(TfEditCookie ec, ITfContext* pic, IpcKeyRequest& req, bool wide);
+    // Password HWND / TSF input-scope heuristics (Mac Secure Input equivalent).
+    bool IsSecureField(TfEditCookie ec, ITfContext* pic) const;
     void EndCompositionKeepingText(TfEditCookie ec);
     bool HasComposition() const { return _composition != nullptr; }
     void ClearMarkedAttribute(TfEditCookie ec, ITfContext* pic, ITfRange* range);

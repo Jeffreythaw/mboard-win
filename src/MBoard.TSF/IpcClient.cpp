@@ -155,12 +155,14 @@ IpcKeyResponse IpcClient::Send(const IpcKeyRequest& req) {
         << ",\"CaretX\":" << req.caretX
         << ",\"CaretY\":" << req.caretY
         << ",\"CaretHeight\":" << req.caretHeight
-        << ",\"App\":" << JsonString(req.app);
-    if (req.hasBefore) {
+        << ",\"App\":" << JsonString(req.app)
+        << ",\"SecureField\":" << (req.secureField ? "true" : "false");
+    // Never send document text from a password / secure field over the pipe.
+    if (req.hasBefore && !req.secureField) {
         oss << ",\"Before\":" << JsonString(req.before)
             << ",\"BeforeIsStart\":" << (req.beforeIsStart ? "true" : "false");
     }
-    if (!req.selection.empty()) oss << ",\"Selection\":" << JsonString(req.selection);
+    if (!req.selection.empty() && !req.secureField) oss << ",\"Selection\":" << JsonString(req.selection);
     oss << "}";
 
     std::string payload = oss.str();

@@ -17,6 +17,7 @@ struct IpcKeyRequest {
     bool beforeIsStart = false;   // `before` reaches the start of the document
     std::wstring selection;       // selected text (Ctrl+Alt hotkeys only)
     std::wstring app;             // host exe name, lower case
+    bool secureField = false;     // password / secure edit control — engine stays off
 };
 
 struct IpcKeyResponse {

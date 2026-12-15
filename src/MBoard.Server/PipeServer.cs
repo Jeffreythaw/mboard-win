@@ -100,9 +100,13 @@ public sealed class PipeServer
     {
         try
         {
+            // Diagnostics only — never log keystrokes, document text, or API keys.
             var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MBoard");
             Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, "server.log"), $"{DateTime.Now:O} {message}{Environment.NewLine}");
+            PrivateFiles.RestrictPath(dir, isDirectory: true);
+            var path = Path.Combine(dir, "server.log");
+            File.AppendAllText(path, $"{DateTime.Now:O} {message}{Environment.NewLine}");
+            PrivateFiles.RestrictPath(path, isDirectory: false);
         }
         catch { }
     }

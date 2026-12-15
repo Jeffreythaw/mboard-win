@@ -903,10 +903,153 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     }
 }
 
+// ---------------- Privacy hardening (Mac PrivateFiles / Secure Input / key migration)
+{
+    void CheckPriv(string name, bool ok, string detail = "")
+    {
+        Console.WriteLine($"{(ok ? "PASS" : "FAIL")} {name}{(detail.Length > 0 ? " -> " + detail : "")}");
+        if (!ok) fails++;
+    }
+
+    CheckPriv("learn: plain English ok", LearningPrivacy.MayLearnWord("quotation", isBurmese: false));
+    CheckPriv("learn: reject digits", !LearningPrivacy.MayLearn("pass123") && !LearningPrivacy.MayLearnWord("room12", isBurmese: false));
+    CheckPriv("learn: reject Myanmar digits", !LearningPrivacy.MayLearn("စမ်း၁၂"));
+    CheckPriv("learn: reject email / url fragments",
+        !LearningPrivacy.MayLearn("user@host") && !LearningPrivacy.MayLearn("gmail.com")
+        && !LearningPrivacy.MayLearn("https") && !LearningPrivacy.MayLearn("www"));
+    CheckPriv("learn: reject API key prefix", !LearningPrivacy.MayLearn("AIzaSyDummyKeyValueHere"));
+    CheckPriv("learn: reject digit secret token", !LearningPrivacy.MayLearn("hunter22"));
+    CheckPriv("rewrite guard still blocks password-near secrets",
+        RewriteSecretGuard.Refuses("my password is hunter22"));
+
+    var se = new SuggestionEngine();
+    se.RecordWord("alpha", isBurmese: false, previous: null, typed: true);
+    se.RecordWord("secret99", isBurmese: false, previous: null, typed: true);
+    se.RecordWord("AIzaSyDummy", isBurmese: false, previous: null, typed: true);
+    CheckPriv("engine skips secret/number learning",
+        se.Learned.Contains("alpha", WordLanguage.English)
+        && !se.Learned.Contains("secret99", WordLanguage.English)
+        && !se.Learned.Contains("AIzaSyDummy", WordLanguage.English));
+
+    // PrivateFiles: owner-only modes (Unix CI) + lockdown reports
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "mboard-private-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var old = Path.Combine(dir, "learned-words.json");
+        File.WriteAllText(old, "{}");
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            File.SetUnixFileMode(old, UnixFileMode.UserRead | UnixFileMode.UserWrite
+                | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        var models = Path.Combine(dir, "LocalModels");
+        Directory.CreateDirectory(models);
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            File.SetUnixFileMode(models, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var model = Path.Combine(models, "model.bin");
+        File.WriteAllBytes(model, new byte[] { 1 });
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            File.SetUnixFileMode(model, UnixFileMode.UserRead | UnixFileMode.UserWrite
+                | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+
+        var changed = PrivateFiles.LockDown(dir);
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            CheckPriv("folder 0700", PrivateFiles.TryGetUnixMode(dir) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute),
+                PrivateFiles.TryGetUnixMode(dir)?.ToString() ?? "?");
+            CheckPriv("old 0644 file fixed to 0600",
+                PrivateFiles.TryGetUnixMode(old) == (UnixFileMode.UserRead | UnixFileMode.UserWrite));
+            CheckPriv("subfolder 0700",
+                PrivateFiles.TryGetUnixMode(models) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute));
+            CheckPriv("subfolder contents untouched",
+                PrivateFiles.TryGetUnixMode(model) == (UnixFileMode.UserRead | UnixFileMode.UserWrite
+                    | UnixFileMode.GroupRead | UnixFileMode.OtherRead));
+            CheckPriv("reports what changed",
+                changed.Contains(Path.GetFileName(dir)) && changed.Contains("learned-words.json") && changed.Contains("LocalModels"),
+                string.Join(",", changed));
+            CheckPriv("second run changes nothing", PrivateFiles.LockDown(dir).Count == 0);
+
+            var fresh = Path.Combine(dir, "learned-bigrams.json");
+            PrivateFiles.Write(fresh, "[]");
+            CheckPriv("new file written 0600",
+                PrivateFiles.TryGetUnixMode(fresh) == (UnixFileMode.UserRead | UnixFileMode.UserWrite));
+            PrivateFiles.Write(fresh, "[1]");
+            CheckPriv("rewrite stays 0600",
+                PrivateFiles.TryGetUnixMode(fresh) == (UnixFileMode.UserRead | UnixFileMode.UserWrite));
+        }
+        else
+        {
+            CheckPriv("LockDown runs on Windows", changed is not null);
+            PrivateFiles.Write(Path.Combine(dir, "learned-bigrams.json"), "[]");
+            CheckPriv("PrivateFiles.Write succeeds", File.Exists(Path.Combine(dir, "learned-bigrams.json")));
+        }
+        CheckPriv("missing folder is a no-op", PrivateFiles.LockDown(Path.Combine(dir, "nope")).Count == 0);
+        try { Directory.Delete(dir, true); } catch { }
+    }
+
+    // SecureField: engine stays off (no composition / candidates)
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "mboard-secure-" + Guid.NewGuid().ToString("N"));
+        var eng = new KeyboardEngine(File.Exists(dictPath) ? dictPath : null, tmp);
+        var (vkU, shU) = charToVk['u'];
+        var normal = eng.HandleRequest(new KeyEventRequest { VkCode = vkU, Shift = shU, App = "notepad.exe" });
+        CheckPriv("normal field still composes", (normal.MarkedText ?? "") == "က" && normal.Handled);
+        eng.HandleRequest(new KeyEventRequest { Action = "focus", App = "notepad.exe" });
+        var secure = eng.HandleRequest(new KeyEventRequest
+        {
+            VkCode = vkU, Shift = shU, App = "loginui.exe", SecureField = true,
+            Before = "should-not-matter",
+        });
+        CheckPriv("secure field unhandled", !secure.Handled && string.IsNullOrEmpty(secure.MarkedText)
+            && string.IsNullOrEmpty(secure.CommitText) && !secure.HasCandidates);
+        var after = eng.HandleRequest(new KeyEventRequest { VkCode = vkU, Shift = shU, App = "notepad.exe" });
+        CheckPriv("secure field cleared prior composition", (after.MarkedText ?? "") == "က");
+        try { Directory.Delete(tmp, true); } catch { }
+    }
+
+    // API keys migrate off plaintext ai-config.json into the key store
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "mboard-keys-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        var store = new MemoryApiKeyStore();
+        var cfgPath = Path.Combine(tmp, "ai-config.json");
+        File.WriteAllText(cfgPath,
+            """
+            {
+              "Enabled": true,
+              "Provider": "gemini",
+              "Model": "gemini-3.5-flash-lite",
+              "ApiKey": "legacy-key-one",
+              "ApiKeys": ["legacy-key-two", "", ""]
+            }
+            """);
+        var ai = new AISuggester(tmp, store);
+        CheckPriv("plaintext keys migrated out of file", !ai.ConfigFileContainsPlaintextKeys());
+        var loaded = ai.LoadConfig();
+        CheckPriv("keys available from store after migration",
+            loaded.HasApiKey && loaded.ResolveApiKeys().Contains("legacy-key-one")
+            && loaded.ResolveApiKeys().Contains("legacy-key-two"));
+        CheckPriv("store holds migrated keys", store.ReadKeys().Count >= 2);
+        var disk = File.ReadAllText(cfgPath);
+        CheckPriv("ai-config.json has empty apiKey after migration",
+            !disk.Contains("legacy-key-one") && !disk.Contains("legacy-key-two"));
+
+        loaded.ApiKey = "fresh-key";
+        loaded.ApiKeys = new List<string> { "fresh-key", "", "" };
+        ai.SaveConfig(loaded);
+        CheckPriv("SaveConfig keeps keys out of file", !ai.ConfigFileContainsPlaintextKeys()
+            && !File.ReadAllText(cfgPath).Contains("fresh-key"));
+        CheckPriv("SaveConfig writes Credential/store", store.ReadKeys().SequenceEqual(new[] { "fresh-key" }));
+        try { Directory.Delete(tmp, true); } catch { }
+    }
+}
+
 if (fails > 0)
 {
     Console.Error.WriteLine($"{fails} test(s) failed.");
     return 1;
 }
-Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement tests PASSED!");
+Console.WriteLine($"All {cases.Length} Pyidaungsu MM typing tests + suggestion + AI key rotation + KeyboardEngine + popup placement + privacy tests PASSED!");
 return 0;

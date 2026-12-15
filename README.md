@@ -52,7 +52,7 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
    - optionally adds MBoard to Windows startup and launches the tray host.
 3. Toggle Burmese (`MM`) ↔ English (`EN`) with **`Shift + Space`** (or left-click the tray icon). While in MM, **`Alt + Shift + Space`** types one temporary English word; Space or Return returns to Myanmar.
 4. Suggestions: **Tab** accepts the first one, **↑ / ↓ + Enter** picks another, **Esc** closes the popup, or click a row.
-5. *(Optional AI Suggestions)* Edit `%APPDATA%\MBoard\ai-config.json` and add up to 3 Gemini API keys under `"apiKeys": ["KEY_1", "KEY_2", "KEY_3"]` (sent via `x-goog-api-key` header with automatic rotation on HTTP `429` / quota limits).
+5. *(Optional AI Suggestions)* Tray → **Configure AI Key…** to store up to 3 Gemini (or OpenAI-compatible) API keys in **Windows Credential Manager**. Provider/model settings stay in `%APPDATA%\MBoard\ai-config.json`. Keys are sent via `x-goog-api-key` with automatic rotation on HTTP `429` / quota limits. See [PRIVACY.md](PRIVACY.md).
 
 ## Build & Test on Windows 10/11
 
