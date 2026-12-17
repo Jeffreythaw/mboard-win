@@ -89,7 +89,7 @@ public sealed class WindowsCredentialApiKeyStore : IApiKeyStore
             catch
             {
                 // Older / hand-edited: one key per line.
-                return AIKeyPool.ResolveKeys(null, text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
+                return AIKeyPool.ResolveKeys(null, text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries));
             }
         }
         finally { CredFree(ptr); }

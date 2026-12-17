@@ -196,39 +196,77 @@ public sealed class SuggestionEngine
         var lower = word.ToLowerInvariant();
         var seen = new HashSet<string>(StringComparer.Ordinal) { lower };
         var ranking = Learned.GetRanking(WordLanguage.English, previousWord);
+        var learnedRows = new List<SuggestionItem>();
+        var vocabRows = new List<SuggestionItem>();
 
-        void AddPrefix(string candidate, bool learned)
+        void AddPrefix(List<SuggestionItem> into, string candidate, bool learned)
         {
-            if (results.Count >= limit) return;
+            if (into.Count >= limit) return;
             var cl = candidate.ToLowerInvariant();
             if (!cl.StartsWith(lower, StringComparison.Ordinal) || !seen.Add(cl)) return;
             var preferred = ranking.PersonalCase.TryGetValue(Completions.Key(candidate), out var p) ? p : candidate;
             var cased = Completions.ApplyCase(word, preferred);
             if (cased.Length <= word.Length) return;
-            results.Add(new SuggestionItem(word + cased[word.Length..], cased[word.Length..], learned));
+            into.Add(new SuggestionItem(word + cased[word.Length..], cased[word.Length..], learned));
         }
 
         // 1–2. Learned words (context first), then personal bigrams.
-        foreach (var w in ranking.Words) AddPrefix(w, true);
-        foreach (var w in Bigrams.Next(previousWord)) AddPrefix(w, true);
+        foreach (var w in ranking.Words) AddPrefix(learnedRows, w, true);
+        foreach (var w in Bigrams.Next(previousWord)) AddPrefix(learnedRows, w, true);
 
-        // 3. Typo / contraction / joined-phrase fixes (replace the typed word).
+        // 3. Typo / contraction / joined-phrase fixes, then spelling-dictionary guesses (replace the typed word).
         SuggestionItem? secondary = null;
+        var fixes = new List<SuggestionItem>();
+        bool misspelled = false;
+        IReadOnlyList<string> guesses = Array.Empty<string>();
         if (canReplace)
         {
             bool known = ranking.Words.Any(w => Completions.Key(w) == Completions.Key(word));
             foreach (var fix in Completions.EnglishCorrections(word, known, out secondary, ranking.PersonalCase))
-                if (results.Count < limit && seen.Add(fix.Title.ToLowerInvariant())) results.Add(fix);
+                if (seen.Add(fix.Title.ToLowerInvariant())) fixes.Add(fix);
+            misspelled = !known && Completions.IsCommonEnglishTypo(word);
+            if (!known && word.Length >= 3 && Spell is ISpellGuesser spell && word.All(c => Completions.IsAsciiLetter(c) || c == '\''))
+            {
+                try
+                {
+                    if (spell.IsMisspelled(word))
+                    {
+                        misspelled = true;
+                        guesses = spell.Guesses(word);
+                    }
+                }
+                catch { guesses = Array.Empty<string>(); }
+                foreach (var row in GuessRows(word, guesses, fixes.Count == 0))
+                    if (fixes.Count < 3 && seen.Add(row.Title.ToLowerInvariant())) fixes.Add(row);
+            }
         }
 
-        // 4. Ranked work / engineering vocabulary, then everyday words.
-        foreach (var w in Completions.RankedWorkEnglish(word, Math.Max(limit * 2, 8))) AddPrefix(w, false);
+        // 4. Ranked work / engineering vocabulary, everyday words, and dictionary guesses that extend the prefix.
+        foreach (var w in Completions.RankedWorkEnglish(word, Math.Max(limit * 2, 8))) AddPrefix(vocabRows, w, false);
         foreach (var w in Completions.EverydayEnglishWords.Where(w => w.StartsWith(lower, StringComparison.OrdinalIgnoreCase))
                      .OrderBy(w => w.Length))
-            AddPrefix(w, false);
+            AddPrefix(vocabRows, w, false);
+        foreach (var g in guesses) AddPrefix(vocabRows, g, false);
 
-        if (secondary is SuggestionItem s && results.Count < limit && seen.Add(s.Title.ToLowerInvariant()))
+        // Tap-to-correct (Mac 0.6.x): a misspelled word that is not the start of a real word puts its fixes
+        // first, then the typed spelling in quotes (keep it), then completions. Tab takes the fix.
+        bool extendsToWord = learnedRows.Count > 0 || vocabRows.Count > 0;
+        if (misspelled && !extendsToWord && fixes.Count > 0 && limit >= 2)
+        {
+            results.AddRange(fixes.Take(limit - 1));
+            results.Add(SuggestionItem.KeepSpelling(word));
+            results.AddRange(learnedRows);
+            results.AddRange(vocabRows);
+        }
+        else
+        {
+            results.AddRange(learnedRows);
+            results.AddRange(fixes);
+            results.AddRange(vocabRows);
+        }
+        if (secondary is SuggestionItem s && seen.Add(s.Title.ToLowerInvariant()))
             results.Add(s);
+        results = results.Take(limit).ToList();
 
         // 5. Mac SmartSuggester: exact shortcuts lead; learned keep priority over glossary;
         //    glossary terms that only re-case an already-offered title are skipped.
@@ -268,6 +306,47 @@ public sealed class SuggestionEngine
         }
 
         return results;
+    }
+
+    /// <summary>System spelling dictionary (Windows Spell Checking API in the server); null = typo list only.</summary>
+    public ISpellGuesser? Spell { get; set; }
+
+    /// <summary>
+    /// Replace rows from spelling guesses (Mac <c>englishSuggestions</c>): an adjacent-letter swap first, then the rest.
+    /// Guesses that only extend the typed prefix are completions, not fixes. A two-word guess is accepted only
+    /// when it keeps every typed letter and adds one space (<c>thankyou</c> → <c>thank you</c>).
+    /// </summary>
+    internal static List<SuggestionItem> GuessRows(string word, IReadOnlyList<string> guesses, bool allowSplit)
+    {
+        var rows = new List<SuggestionItem>();
+        var literal = Completions.Key(word);
+        bool allCaps = word.Length > 1 && word == word.ToUpperInvariant();
+        string Cased(string g) => allCaps ? g.ToUpperInvariant()
+            : char.IsUpper(word[0]) ? char.ToUpperInvariant(g[0]) + g[1..] : g;
+        var singles = new List<string>();
+        foreach (var g in guesses)
+        {
+            if (string.IsNullOrWhiteSpace(g)) continue;
+            var parts = g.Split(' ');
+            if (parts.Length == 2)
+            {
+                if (allowSplit && parts.All(x => x.Length > 0 && x.All(char.IsLetter))
+                    && Completions.Key(string.Concat(parts)) == literal)
+                {
+                    int boundary = parts[0].Length;
+                    rows.Add(SuggestionItem.ReplaceWith(word[..boundary] + " " + word[boundary..], word));
+                }
+                continue;
+            }
+            if (parts.Length != 1 || !g.All(c => char.IsLetter(c) || c == '\'' || c == '’')) continue;
+            var key = Completions.Key(g);
+            if (key == literal || key.StartsWith(literal, StringComparison.Ordinal)) continue;
+            singles.Add(g);
+        }
+        var swap = singles.FirstOrDefault(g => EnglishAutocorrect.IsAdjacentSwap(literal, Completions.Key(g)));
+        if (swap is not null) { singles.Remove(swap); singles.Insert(0, swap); }
+        foreach (var g in singles) rows.Add(SuggestionItem.ReplaceWith(Cased(g), word));
+        return rows;
     }
 
     // ---------------- next word

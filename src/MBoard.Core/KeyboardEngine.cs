@@ -75,6 +75,10 @@ public sealed class KeyboardEngine
 
     // Undo for text-replacement auto expansion (Backspace right after) and for Rewrite / Grammar (Ctrl+Alt+Z).
     private (string Inserted, string Original)? _expansionUndo;
+    /// <summary>Last word-level autocorrection (corrected word + separator, typed word); an immediate Backspace restores it.</summary>
+    private (string Corrected, string Original)? _autocorrectUndo;
+    /// <summary>Words the user reverted or kept this session: never autocorrect them again (Mac autocorrectRejected).</summary>
+    private readonly HashSet<string> _autocorrectRejected = new(StringComparer.Ordinal);
     private string? _keptShortcutAt;
     private (string Inserted, string Original)? _undoSlot;
 
@@ -107,6 +111,13 @@ public sealed class KeyboardEngine
     {
         get { lock (_gate) return _settings.SuggestionsEnabled; }
         set { lock (_gate) { _settings.SuggestionsEnabled = value; SaveSettingsLocked(); if (!value) ClearCandidates(); } }
+    }
+
+    /// <summary>Fix English spelling as each word is finished (Mac "Auto-correct Spelling (English)").</summary>
+    public bool EnglishAutocorrectEnabled
+    {
+        get { lock (_gate) return _settings.EnglishAutocorrect; }
+        set { lock (_gate) { _settings.EnglishAutocorrect = value; SaveSettingsLocked(); } }
     }
 
     public bool AutoTextReplacement
@@ -367,6 +378,24 @@ public sealed class KeyboardEngine
         PokeFocusedApp?.Invoke(IpcProtocol.VK_CANDIDATE_CLICK);
     }
 
+    /// <summary>
+    /// A mouse click outside the suggestion bar, or a switch to another app (Mac 0.6.x): close the bar and
+    /// drop late results (AI completions, ranking refresh, Auto Grammar) until the next key. An AI Writing /
+    /// Rewrite / Translate session stays open, since it is driven with the mouse as well.
+    /// </summary>
+    public void DismissCandidates()
+    {
+        lock (_gate)
+        {
+            if (_rewritePhase != RewritePhase.Idle) return;
+            _autocorrectUndo = null;
+            _expansionUndo = null;
+            ForgetPrevious();
+            CancelGrammarLocked();
+            ClearCandidates();
+        }
+    }
+
     public KeyEventResponse HandleRequest(KeyEventRequest req)
     {
         bool languageChanged = false;
@@ -425,6 +454,7 @@ public sealed class KeyboardEngine
             _oneWordEnglish = false;
             _pendingClick = null;
             _expansionUndo = null;
+            _autocorrectUndo = null;
             if (req.Action != "commit")
             {
                 ForgetPrevious();
@@ -590,16 +620,22 @@ public sealed class KeyboardEngine
         int vk = req.VkCode;
         bool hasContext = req.Before is not null;
         if (hasContext) _englishWord = Completions.EnglishPrefix(req.Before!);
+        var autocorrectUndo = _autocorrectUndo;
+        _autocorrectUndo = null;
+        // Email address / URL / path being typed: no suggestions, autocorrect or learning (Mac EnglishTokenContext).
+        bool technical = hasContext && EnglishAutocorrect.IsTechnicalContext(req.Before);
 
         if (vk == VK_BACK)
         {
+            if (autocorrectUndo is { } ac && TryUndoAutocorrect(req, ac) is KeyEventResponse reverted) return reverted;
             if (TryUndoExpansion(req) is KeyEventResponse undo) return undo;
             _keptShortcutAt = null;
             if (_englishWord.Length > 0)
             {
                 _englishWord = _englishWord[..^1];
                 var ctx = hasContext && req.Before!.Length > 0 ? req.Before[..^1] : null;
-                RefreshEnglishCandidates(ctx);
+                if (EnglishAutocorrect.IsTechnicalContext(ctx)) ClearCandidates();
+                else RefreshEnglishCandidates(ctx);
             }
             else
             {
@@ -612,10 +648,17 @@ public sealed class KeyboardEngine
 
         if (vk == VK_SPACE)
         {
-            if (TryAutoExpand(req) is KeyEventResponse expanded) return expanded;
-            FinalizeEnglishWord();
-            ShowNextWordCandidates(isBurmese: false);
-            return PassThrough();
+            if (!technical && TryAutoExpand(req) is KeyEventResponse expanded) return expanded;
+            var corrected = technical ? null : TryAutocorrect(req, ' ');
+            FinalizeEnglishWord(learn: !technical);
+            if (technical)
+            {
+                // No "next word" guesses after an email / URL.
+                ForgetPrevious();
+                ClearCandidates();
+            }
+            else ShowNextWordCandidates(isBurmese: false);
+            return corrected ?? PassThrough();
         }
         _keptShortcutAt = null;
 
@@ -623,16 +666,90 @@ public sealed class KeyboardEngine
         if (typed is char ch && (Completions.IsAsciiLetter(ch) || (ch == '\'' && _englishWord.Length > 0)))
         {
             _englishWord += ch;
-            RefreshEnglishCandidates(hasContext ? req.Before + ch : null);
+            if (hasContext && EnglishAutocorrect.IsTechnicalContext(req.Before + ch)) ClearCandidates();
+            else RefreshEnglishCandidates(hasContext ? req.Before + ch : null);
             return PassThrough();
         }
 
         // Anything else (Enter, punctuation, digits, arrows, Home/End …) ends the word.
-        FinalizeEnglishWord();
+        // Enter and sentence punctuation finish the word: autocorrect it first (the app then types the key).
+        KeyEventResponse? fixedWord = null;
+        if (!technical && (vk == VK_RETURN || (typed is char p && AutocorrectTriggers.Contains(p))))
+            fixedWord = TryAutocorrect(req, vk == VK_RETURN ? null : typed);
+        FinalizeEnglishWord(learn: !technical);
         ForgetPrevious();
         ClearCandidates();
-        if (typed is char other && hasContext) ShowReplacementOrArithmetic(req.Before + other, req.BeforeIsStart);
-        return PassThrough();
+        if (fixedWord is null && typed is char other && hasContext) ShowReplacementOrArithmetic(req.Before + other, req.BeforeIsStart);
+        return fixedWord ?? PassThrough();
+    }
+
+    /// <summary>Keys that finish a word and trigger autocorrect (Mac: Space, Return, <c>. , ! ? ; : ) "</c>).</summary>
+    private const string AutocorrectTriggers = ".,!?;:)\"";
+
+    /// <summary>Apps where silent correction would damage code (Mac <c>noCorrection</c> default: VS Code).</summary>
+    private static readonly HashSet<string> NoAutocorrectApps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "code.exe", "code - insiders.exe", "cursor.exe", "devenv.exe", "windowsterminal.exe", "wt.exe",
+        "powershell_ise.exe", "rider64.exe", "idea64.exe", "pycharm64.exe", "notepad++.exe", "sublime_text.exe",
+    };
+
+    /// <summary>
+    /// Word-level English autocorrect when a word is finished (Mac 0.6.x <c>autocorrectEnglishWord</c>).
+    /// The key itself still reaches the app (Handled = false); the DLL first replaces the typed word, and
+    /// only if the document still shows exactly that word before the caret.
+    /// </summary>
+    private KeyEventResponse? TryAutocorrect(KeyEventRequest req, char? separator)
+    {
+        if (!_settings.EnglishAutocorrect || req.Before is null || NoAutocorrectApps.Contains(_app)) return null;
+        var typed = Completions.EnglishPrefix(req.Before);
+        if (typed.Length == 0 || typed.Length > 40) return null;
+        int start = req.Before.Length - typed.Length;
+        if (start > 0)
+        {
+            char c = req.Before[start - 1];
+            // Not a whole word (we missed its start), or part of an email / URL / path.
+            if (char.IsLetterOrDigit(c) || "@./\\:_#~".Contains(c)) return null;
+        }
+        else if (!req.BeforeIsStart) return null;
+        var learned = _suggestions.Learned;
+        string? fixedWord;
+        try
+        {
+            fixedWord = EnglishAutocorrect.Correction(
+                typed,
+                isRejected: w => _autocorrectRejected.Contains(w),
+                isKnownWord: w => learned.Contains(w, WordLanguage.English),
+                spellGuess: Spell is ISpellGuesser sp ? sp.AutocorrectGuess : null);
+        }
+        catch (Exception ex)
+        {
+            Log($"autocorrect failed: {ex.Message}");
+            return null;
+        }
+        if (fixedWord is null || fixedWord == typed) return null;
+        _englishWord = fixedWord;
+        // Backspace right after the separator restores the typed word (Return: newline forms differ, no undo).
+        if (separator is char sep) _autocorrectUndo = (fixedWord + sep, typed);
+        return new KeyEventResponse { Handled = false, CommitText = fixedWord, ReplaceBefore = typed, MarkedText = "" };
+    }
+
+    /// <summary>Backspace straight after an autocorrection: put the typed word back and drop the separator,
+    /// as the Backspace would have. The word is never autocorrected again this session.</summary>
+    private KeyEventResponse? TryUndoAutocorrect(KeyEventRequest req, (string Corrected, string Original) undo)
+    {
+        if (req.Before is null || !req.Before.EndsWith(undo.Corrected, StringComparison.Ordinal)) return null;
+        _autocorrectRejected.Add(undo.Original.ToLowerInvariant());
+        _englishWord = string.Empty;
+        ForgetPrevious();
+        ClearCandidates();
+        return new KeyEventResponse { Handled = true, CommitText = undo.Original, ReplaceBefore = undo.Corrected, MarkedText = "" };
+    }
+
+    /// <summary>System spelling dictionary for autocorrect, spelling guesses and tap-to-correct.</summary>
+    public ISpellGuesser? Spell
+    {
+        get => _suggestions.Spell;
+        set => _suggestions.Spell = value;
     }
 
     /// <summary>The character a US-layout key produces in English mode (letters, digits and common punctuation).</summary>
@@ -663,11 +780,11 @@ public sealed class KeyboardEngine
         };
     }
 
-    private void FinalizeEnglishWord()
+    private void FinalizeEnglishWord(bool learn = true)
     {
         var word = _englishWord.TrimEnd('\'');
         _englishWord = string.Empty;
-        if (word.Length >= 2)
+        if (word.Length >= 2 && learn)
         {
             if (_settings.LearningEnabled)
             {
@@ -883,6 +1000,20 @@ public sealed class KeyboardEngine
                 return InsertRewriteVariant(chosen);
             case CandidateKind.Grammar:
                 return ApplyGrammar();
+        }
+
+        if (chosen.Kind == CandidateKind.Keep && chosen.Replace is string kept)
+        {
+            // "Keep" row: the typed spelling is intended. Insert nothing, stop autocorrect from
+            // changing it and learn it (Mac keepSpelling).
+            ClearCandidates();
+            _autocorrectRejected.Add(kept.ToLowerInvariant());
+            if (_settings.LearningEnabled && LooksLikeWord(kept))
+            {
+                _suggestions.RecordWord(kept, isBurmese: false, _previousWord, typed: false);
+                MarkDirty();
+            }
+            return Unchanged(handled: true);
         }
 
         var pending = _composition.FinalizedText;
@@ -1654,16 +1785,44 @@ public sealed class KeyboardEngine
         }, null, Math.Max(500, cfg.AutoGrammarIdleMs), Timeout.Infinite);
     }
 
+    /// <summary>Last Auto Grammar outcome, for the tray status line (Mac AutoGrammarController.lastResult).</summary>
+    private string? _grammarLastResult;
+    private void NoteGrammar(string result) => _grammarLastResult = result;
+
+    /// <summary>
+    /// One tray-menu line saying what Auto Grammar does in the current app right now
+    /// (Mac 0.6.x <c>statusLine</c>): off, not allowed here, needs an AI key, or the last check's result.
+    /// </summary>
+    public string AutoGrammarStatus
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var cfg = RewriteCfg;
+                if (!cfg.AutoGrammarEnabled) return "Status: off";
+                if (string.IsNullOrEmpty(_app)) return "Status: click into a text field first";
+                var appName = Path.GetFileNameWithoutExtension(_app);
+                if (!cfg.IsAutoGrammarAllowed(_app)) return $"Status: not allowed in {appName}";
+                if (!AIReady) return "Status: needs an AI key (Configure AI Key…)";
+                if (_grammarLastResult is string last) return $"Status: on · last check: {last}";
+                return $"Status: on · pause typing {Math.Max(500, cfg.AutoGrammarIdleMs) / 1000.0:0.0} s to check";
+            }
+        }
+    }
+
     private void StartGrammarCheck(KeyEventRequest req)
     {
         var cfg = RewriteCfg;
-        if (!cfg.IsAutoGrammarAllowed(_app) || req.Before is null) return;
-        if (IsTypingForGrammar()) return;
-        if (AutoGrammar.ExtractCurrent(req.Before) is not AutoGrammar.Extracted ex) return;
+        if (!cfg.IsAutoGrammarAllowed(_app)) return;
+        if (req.Before is null) { NoteGrammar("app did not share its text"); return; }
+        if (IsTypingForGrammar()) { NoteGrammar("waiting (word still being typed)"); return; }
+        if (AutoGrammar.ExtractCurrent(req.Before) is not AutoGrammar.Extracted ex) { NoteGrammar("nothing to check"); return; }
         if (_grammarRecent.Contains(ex.Text)) return;
-        if (RewriteMasking.BlockReason(ex.Text, cfg.MaxSourceScalars) != RewriteBlockReason.None) return;
-        if (AutoGrammar.LooksRomanizedBurmese(ex.Text)) return;
-        if (!_grammarLimiter.TryAcquire(DateTime.UtcNow)) return;
+        if (RewriteMasking.BlockReason(ex.Text, cfg.MaxSourceScalars) != RewriteBlockReason.None)
+        { NoteGrammar("skipped (email, link, path, secret-looking or too long)"); return; }
+        if (AutoGrammar.LooksRomanizedBurmese(ex.Text)) { NoteGrammar("skipped (Romanized Burmese)"); return; }
+        if (!_grammarLimiter.TryAcquire(DateTime.UtcNow)) { NoteGrammar($"rate limit reached ({cfg.AutoGrammarMaxPerMinute}/min)"); return; }
         _grammarRecent.Insert(ex.Text);
 
         var mask = RewriteMasking.Mask(ex.Text, cfg.CustomMaskTerms);
@@ -1679,14 +1838,16 @@ public sealed class KeyboardEngine
             lock (_gate)
             {
                 ActivityChanged?.Invoke(null);
-                if (gen != _grammarGen || text is null) return;
-                if (RewriteResponseParser.ParseGrammar(text) is not (string corrected0, bool changed, _)) return;
+                if (gen != _grammarGen) return;
+                if (text is null) { NoteGrammar("AI request failed (check key / network)"); return; }
+                if (RewriteResponseParser.ParseGrammar(text) is not (string corrected0, bool changed, _))
+                { NoteGrammar("AI answer could not be read"); return; }
                 var corrected = ex.Unfinished ? AutoGrammar.KeepTrailingPunctuation(ex.Text, corrected0) : corrected0;
-                if (!RewriteMasking.IsAcceptableVariant(corrected, mask.Masked)) return;
-                if (AutoGrammar.Restore(corrected, ex.Text, mask) is not string restored) return;
-                if (!AutoGrammar.ShouldShow(ex.Text, restored, changed)) return;
+                if (!RewriteMasking.IsAcceptableVariant(corrected, mask.Masked)) { NoteGrammar("not applied (a number or time changed)"); return; }
+                if (AutoGrammar.Restore(corrected, ex.Text, mask) is not string restored) { NoteGrammar("not applied (a number or time changed)"); return; }
+                if (!AutoGrammar.ShouldShow(ex.Text, restored, changed)) { NoteGrammar("no change needed"); return; }
                 // 0.7.4: refuse completions that add / continue content words.
-                if (AutoGrammar.AddsContent(ex.Text, restored)) return;
+                if (AutoGrammar.AddsContent(ex.Text, restored)) { NoteGrammar("not applied (the AI added words)"); return; }
                 _grammarRecent.Insert(restored);
                 _grammarPending = (ex.Text, ex.Trailing, restored, gen);
                 if (auto && AutoGrammar.IsSafeForAutoApply(ex.Text, restored))
@@ -1696,6 +1857,7 @@ public sealed class KeyboardEngine
                 }
                 else
                 {
+                    NoteGrammar("suggested (Tab to apply)");
                     ShowCandidates(new List<SuggestionItem>
                     {
                         new(restored, restored, IsAI: true) { Kind = CandidateKind.Grammar, Label = "Grammar ⇥" },
@@ -1714,6 +1876,7 @@ public sealed class KeyboardEngine
             return Unchanged(handled: false);
         }
         _grammarPending = null;
+        NoteGrammar("fixed");
         _undoSlot = (corrected + trailing, sentence + trailing);
         ShowCandidates(new List<SuggestionItem> { SuggestionItem.ActionRow("✦ Grammar fixed · Ctrl+Alt+Z undo", "dismiss") });
         return new KeyEventResponse

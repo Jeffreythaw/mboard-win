@@ -29,8 +29,12 @@ public static class Program
         var dictPath = Path.Combine(AppContext.BaseDirectory, "resources", "BurmeseWords.txt");
         var pipeServer = new PipeServer(dictPath);
         var engine = pipeServer.Engine;
+        // Windows' own spelling dictionary (Mac uses NSSpellChecker) for autocorrect and spelling guesses.
+        engine.Spell = WindowsSpellChecker.TryCreate(PipeServer.Log);
         var popup = new CandidateWindow();
         popup.CandidateClicked += item => engine.AcceptByClick(item);
+        // Mac 0.6.x: a click outside the bar or an app switch closes it.
+        using var dismissWatcher = new PopupDismissWatcher(popup, engine.DismissCandidates);
 
         using var mmIcon = ModeIcon("MM", Color.FromArgb(0x2B, 0x6C, 0xE5), false);
         using var enIcon = ModeIcon("EN", Color.FromArgb(0x4B, 0x55, 0x63), false);
@@ -74,6 +78,9 @@ public static class Program
 
         var learnItem = new ToolStripMenuItem("Learn My Words") { Checked = engine.LearningEnabled, CheckOnClick = true };
         learnItem.CheckedChanged += (_, _) => engine.LearningEnabled = learnItem.Checked;
+
+        var autocorrectItem = new ToolStripMenuItem("Auto-correct Spelling (English)") { Checked = engine.EnglishAutocorrectEnabled, CheckOnClick = true };
+        autocorrectItem.CheckedChanged += (_, _) => engine.EnglishAutocorrectEnabled = autocorrectItem.Checked;
 
         var replaceItem = new ToolStripMenuItem("Auto Text Replacement (Space)") { Checked = engine.AutoTextReplacement, CheckOnClick = true };
         replaceItem.CheckedChanged += (_, _) => engine.AutoTextReplacement = replaceItem.Checked;
@@ -124,6 +131,8 @@ public static class Program
 
         var grammarItem = new ToolStripMenuItem("✦ Auto Grammar") { Checked = engine.AutoGrammarEnabled, CheckOnClick = true };
         grammarItem.CheckedChanged += (_, _) => engine.AutoGrammarEnabled = grammarItem.Checked;
+        // Mac 0.6.x: one greyed line under Auto Grammar saying why it is quiet (refreshed when the menu opens).
+        var grammarStatusItem = new ToolStripMenuItem(engine.AutoGrammarStatus) { Enabled = false };
 
         var aiConfigItem = new ToolStripMenuItem("Configure AI Key…");
         aiConfigItem.Click += (_, _) => ConfigureAiKeys(engine);
@@ -486,6 +495,7 @@ public static class Program
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(sugItem);
         menu.Items.Add(learnItem);
+        menu.Items.Add(autocorrectItem);
         menu.Items.Add(replaceItem);
         menu.Items.Add(editReplacements);
         menu.Items.Add(engineeringItem);
@@ -499,6 +509,7 @@ public static class Program
         menu.Items.Add(localModelsRoot);
         menu.Items.Add(cloudRewriteItem);
         menu.Items.Add(grammarItem);
+        menu.Items.Add(grammarStatusItem);
         menu.Items.Add(aiConfigItem);
         menu.Items.Add(rewriteSettings);
         menu.Items.Add(new ToolStripSeparator());
@@ -514,6 +525,8 @@ public static class Program
         {
             // rewrite-config.json may have been edited by hand.
             grammarItem.Checked = engine.AutoGrammarEnabled;
+            grammarStatusItem.Text = engine.AutoGrammarStatus;
+            autocorrectItem.Checked = engine.EnglishAutocorrectEnabled;
             aiWritingItem.Checked = engine.RewriteEnabled;
             aboutItem.Text = $"MBoard {UpdateChecker.CurrentVersionText} for Windows";
             RebuildLocalModelsMenu();
@@ -623,7 +636,7 @@ public static class Program
         form.CancelButton = cancel;
         if (form.ShowDialog() != DialogResult.OK) return;
 
-        var keys = box.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        var keys = box.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(s => s.Length > 0).Take(3).ToList();
         cfg.ApiKey = keys.Count > 0 ? keys[0] : "";
         cfg.ApiKeys = keys.Count > 0 ? keys : new List<string> { "", "", "" };

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.2
+
+Mac parity: the typing features mboard-mac added in 0.6.x–0.7.4 that Windows was still missing.
+
+- **English autocorrect as you type** (Mac "Auto-correct Spelling (English)", on by default). When you finish a word with Space, Enter or `. , ! ? ; : ) "`, MBoard fixes it on the spot, offline: the curated typo list (`teh` → the), unambiguous contractions (`dont` → don't, `im` → I'm), `i` → I, and the **Windows spelling dictionary** (Windows Spell Checking API, the one Edge and system text boxes use; at most 1 edit for words of 4 letters or fewer, 2 otherwise; single words only). Acronyms (HVAC), inner capitals (iPhone), chat shorthand (thx, pls, tmrw) and your learned words are left alone. **Backspace right after** restores what you typed, and MBoard stops correcting that word for the session. Skipped in password fields and in code editors (VS Code, Visual Studio, Cursor, JetBrains IDEs, Notepad++, Sublime, Windows Terminal). The word is replaced only if the app still shows exactly it before the caret. Tray: **Auto-correct Spelling (English)**.
+- **Tap-to-correct.** When the word you are typing is misspelled (and is not the start of a real word), the suggestion bar shows the fix first (typo list, contraction, missed space such as `thankyou` → `thank you`, Windows spelling guess, adjacent-letter swaps first) and then your exact spelling in quotes. Tab takes the fix; picking the quoted word keeps it, stops autocorrect from changing it and learns it.
+- **No suggestions, autocorrect or learning inside email addresses, URLs and paths** (`jeff@gmail.com`, `site.com/docs`, `my_name`), and no next-word guesses after them.
+- **Suggestion bar no longer sticks.** It closes when you click anywhere outside it (in the text field, another window, a browser's autofill list) or switch apps, and late results (AI completions, Auto Grammar) cannot pop it back. An AI Writing / Translate panel stays open.
+- **Auto Grammar tells you why it is quiet.** A greyed line under *✦ Auto Grammar* in the tray menu shows its status in the last app you typed in: off, not allowed here, needs an AI key, or the last check's result (fixed, no change needed, suggested, skipped for email/link, rate limit, AI request failed, not applied because the AI added words).
+- Visible version **0.7.2** across `MBoard.Core.csproj`, `MBoard.Server.csproj`, `MBoardTSF.rc`, `installer/MBoardSetup.iss`, CI defaults and the tray. Existing settings are preserved (new `englishAutocorrect` key in `settings.json`, default on).
+
 ## 0.7.1
 
 Patch release — replace the **0.7.0** installer.
