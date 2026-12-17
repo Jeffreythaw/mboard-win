@@ -141,6 +141,10 @@ public sealed class SuggestionEngine
 
         foreach (var w in learned) Add(w, true);
         foreach (var w in Bigrams.Next(previousWord)) Add(w, true);
+        // Offline AI-distilled personal Burmese phrases (Mac 2b).
+        if (Personal is { HasProfileData: true } personal)
+            foreach (var item in personal.PrefixMatches(prefix, isBurmese: true, limit: 2))
+                if (results.Count < limit && seen.Add(item.Title)) results.Add(item);
         foreach (var w in Completions.ConversationalMatches(prefix)) Add(w, false);
         if (results.Count < limit && _burmeseDict.Count > 0)
         {
@@ -213,6 +217,10 @@ public sealed class SuggestionEngine
         // 1–2. Learned words (context first), then personal bigrams.
         foreach (var w in ranking.Words) AddPrefix(learnedRows, w, true);
         foreach (var w in Bigrams.Next(previousWord)) AddPrefix(learnedRows, w, true);
+        // Offline AI-distilled personal English phrases (Mac 2b).
+        if (Personal is { HasProfileData: true } personal)
+            foreach (var item in personal.PrefixMatches(word, isBurmese: false, limit: 2))
+                if (learnedRows.Count < limit && seen.Add(item.Title.ToLowerInvariant())) learnedRows.Add(item);
 
         // 3. Typo / contraction / joined-phrase fixes, then spelling-dictionary guesses (replace the typed word).
         SuggestionItem? secondary = null;
@@ -308,6 +316,9 @@ public sealed class SuggestionEngine
         return results;
     }
 
+    /// <summary>AI Personal Learning profile (offline ✦ rows); null = off.</summary>
+    public AIUserLearner? Personal { get; set; }
+
     /// <summary>System spelling dictionary (Windows Spell Checking API in the server); null = typo list only.</summary>
     public ISpellGuesser? Spell { get; set; }
 
@@ -364,6 +375,10 @@ public sealed class SuggestionEngine
         }
 
         foreach (var w in Bigrams.Next(key)) Add(w, true);
+        // Offline AI-distilled personal next-word continuations.
+        if (Personal is { HasProfileData: true } personal)
+            foreach (var item in personal.NextWordMatches(key, isBurmese, limit))
+                if (results.Count < limit && seen.Add(Completions.Key(item.Title))) results.Add(item);
         var trigrams = isBurmese ? MacData.BurmeseTrigrams : MacData.EnglishTrigrams;
         if (!string.IsNullOrWhiteSpace(beforePrevious)
             && trigrams.TryGetValue(Completions.Key(beforePrevious.Trim()) + "|" + Completions.Key(key), out var chain))
