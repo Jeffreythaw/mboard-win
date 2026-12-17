@@ -17,6 +17,9 @@ public enum CandidateKind
     Grammar,
     /// Non-insertable row (error / guidance / confirm). Tab runs <see cref="SuggestionItem.ActionId"/>.
     Action,
+    /// Tap-to-correct "keep" row (Mac <c>.keep</c>): the typed spelling (<see cref="SuggestionItem.Replace"/>)
+    /// is intended. Inserts nothing, stops autocorrect from changing it and learns it.
+    Keep,
 }
 
 public readonly record struct SuggestionItem(string Title, string Suffix, bool Learned = false, bool IsAI = false)
@@ -35,6 +38,10 @@ public readonly record struct SuggestionItem(string Title, string Suffix, bool L
 
     public static SuggestionItem ReplaceWith(string replacement, string input, string? label = null) =>
         new(replacement, "") { Kind = CandidateKind.Replace, Replace = input, Label = label };
+
+    /// <summary>Keep row shown as “typed” beside a spelling fix.</summary>
+    public static SuggestionItem KeepSpelling(string typed) =>
+        new($"“{typed}”", "") { Kind = CandidateKind.Keep, Replace = typed };
 
     public static SuggestionItem ActionRow(string message, string actionId = "dismiss") =>
         new(message, "", IsAI: true) { Kind = CandidateKind.Action, ActionId = actionId };

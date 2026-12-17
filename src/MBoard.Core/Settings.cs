@@ -9,6 +9,9 @@ public sealed class MBoardSettings
 {
     [JsonPropertyName("suggestionsEnabled")] public bool SuggestionsEnabled { get; set; } = true;
     [JsonPropertyName("autoTextReplacement")] public bool AutoTextReplacement { get; set; } = true;
+    /// <summary>Fix English spelling when a word is finished (Mac <c>englishAutocorrectEnabled</c>, default on).
+    /// Backspace right after restores the typed word.</summary>
+    [JsonPropertyName("englishAutocorrect")] public bool EnglishAutocorrect { get; set; } = true;
     [JsonPropertyName("learningEnabled")] public bool LearningEnabled { get; set; } = true;
     /// <summary>Engineering / personal dictionary suggestions (Mac <c>engineeringDictionary</c>, default on).</summary>
     [JsonPropertyName("engineeringDictionary")] public bool EngineeringDictionary { get; set; } = true;

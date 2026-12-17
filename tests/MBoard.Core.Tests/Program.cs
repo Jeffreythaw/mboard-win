@@ -728,6 +728,7 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     Type("i has a apple.");
     bool applied = false;
     for (int w = 0; w < 100 && !applied; w++)
+    // English autocorrect fixes "i" -> "I" when the word is finished (Space).
     {
         Thread.Sleep(30);
         while (pokes.TryDequeue(out var vk)) Key(vk);
@@ -735,7 +736,7 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
     }
     Check($"auto grammar applied after idle -> '{doc}'", applied);
     Key('Z', ctrl: true, alt: true);
-    Check($"Ctrl+Alt+Z undoes grammar -> '{doc}'", doc == "i has a apple.");
+    Check($"Ctrl+Alt+Z undoes grammar -> '{doc}'", doc == "I has a apple.");
 
     // Open non-grammar suggestion bar must block Auto Grammar (0.7.4 isTyping gate).
     while (pokes.TryDequeue(out _)) { }
@@ -769,7 +770,7 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
         while (pokes.TryDequeue(out var vk)) Key(vk);
         refusedApplied = doc != refuseDoc;
     }
-    Check($"auto grammar refuses added words -> '{doc}'", !refusedApplied && doc == "i has send the file.");
+    Check($"auto grammar refuses added words -> '{doc}'", !refusedApplied && doc == "I has send the file.");
 
     try { Directory.Delete(tmp, true); } catch { }
 }
@@ -1553,15 +1554,182 @@ Check("rotator wrap 0", rot.OrderedIndices(3).SequenceEqual(new[] { 0, 1, 2 }));
             iss.Contains("VersionInfoVersion={#AppVersion}", StringComparison.Ordinal));
         CheckIss("VersionInfoProductVersion set from AppVersion",
             iss.Contains("VersionInfoProductVersion={#AppVersion}", StringComparison.Ordinal));
-        CheckIss("AppVersion default is 0.7.1",
-            iss.Contains("#define AppVersion \"0.7.1\"", StringComparison.Ordinal));
+        CheckIss("AppVersion default is 0.7.2",
+            iss.Contains("#define AppVersion \"0.7.2\"", StringComparison.Ordinal));
         var coreCsproj = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(issPath)!, "..", "src", "MBoard.Core", "MBoard.Core.csproj"));
         var serverCsproj = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(issPath)!, "..", "src", "MBoard.Server", "MBoard.Server.csproj"));
-        CheckIss("MBoard.Core Version 0.7.1",
-            File.Exists(coreCsproj) && File.ReadAllText(coreCsproj).Contains("<Version>0.7.1</Version>", StringComparison.Ordinal));
-        CheckIss("MBoard.Server Version 0.7.1",
-            File.Exists(serverCsproj) && File.ReadAllText(serverCsproj).Contains("<Version>0.7.1</Version>", StringComparison.Ordinal));
+        CheckIss("MBoard.Core Version 0.7.2",
+            File.Exists(coreCsproj) && File.ReadAllText(coreCsproj).Contains("<Version>0.7.2</Version>", StringComparison.Ordinal));
+        CheckIss("MBoard.Server Version 0.7.2",
+            File.Exists(serverCsproj) && File.ReadAllText(serverCsproj).Contains("<Version>0.7.2</Version>", StringComparison.Ordinal));
     }
+}
+
+
+// English autocorrect, spelling guesses, tap-to-correct and email/URL skip (mboard-mac 0.6.x port)
+{
+    var guesses = new Dictionary<string, string>
+    {
+        ["recieve"] = "receive", ["wrok"] = "work", ["becuz"] = "because", ["quikly"] = "quickly",
+        ["mesage"] = "message", ["hte"] = "the", ["thx"] = "the", ["zzzq"] = "quiz", ["teh"] = "the",
+        ["alot"] = "a lot", ["ur"] = "our",
+    };
+    var known = new HashSet<string> { "mboard", "kojeffrey" };
+    string? Fix(string w) => EnglishAutocorrect.Correction(w, null, x => known.Contains(x),
+        x => guesses.TryGetValue(x.ToLowerInvariant(), out var g) ? g : null);
+    Check("AC i -> I", Fix("i") == "I");
+    Check($"AC teh -> the -> {Fix("teh")}", Fix("teh") == "the");
+    Check($"AC Teh -> The -> {Fix("Teh")}", Fix("Teh") == "The");
+    Check($"AC im -> I'm -> {Fix("im")}", Fix("im") == "I'm");
+    Check($"AC dont -> don't -> {Fix("dont")}", Fix("dont") == "don't");
+    Check($"AC Dont -> Don't -> {Fix("Dont")}", Fix("Dont") == "Don't");
+    Check("AC ambiguous were kept", Fix("were") is null);
+    Check("AC ambiguous its kept", Fix("its") is null);
+    Check($"AC wrok -> work -> {Fix("wrok")}", Fix("wrok") == "work");
+    Check($"AC quikly -> quickly -> {Fix("quikly")}", Fix("quikly") == "quickly");
+    Check($"AC mesage -> message -> {Fix("mesage")}", Fix("mesage") == "message");
+    Check("AC far guess refused (zzzq)", Fix("zzzq") is null);
+    Check("AC multi-word guess refused (alot)", Fix("alot") is null);
+    Check("AC chat shorthand kept (thx)", Fix("thx") is null);
+    Check("AC short word 2 edits refused", EnglishAutocorrect.Correction("hwta", null, _ => false, _ => "what") is null);
+    Check("AC 2-letter word not spell-guessed (ur)", Fix("ur") is null);
+    Check("AC acronym kept", Fix("HVAC") is null);
+    Check("AC inner caps kept", Fix("iPhone") is null);
+    Check("AC known word kept", Fix("mboard") is null);
+    Check("AC known word kept (cap)", Fix("Kojeffrey") is null);
+    Check("AC learned typo still fixed by list", EnglishAutocorrect.Correction("teh", null, _ => true, _ => null) == "the");
+    Check("AC rejected word never fixed", EnglishAutocorrect.Correction("teh", x => x == "teh", _ => false, _ => null) is null);
+    Check("AC correct word untouched", Fix("hello") is null);
+    Check("AC digits refused", Fix("abc1") is null);
+    Check("AC editDistance swap = 1", EnglishAutocorrect.EditDistance("wrok", "work") == 1);
+    Check("AC editDistance insert = 1", EnglishAutocorrect.EditDistance("quikly", "quickly") == 1);
+    Check("AC matchCase keeps proper noun", EnglishAutocorrect.MatchCase("Singapore", "singpore") == "Singapore");
+
+    Check("tech: plain word is prose", !EnglishAutocorrect.IsTechnicalContext("hello"));
+    Check("tech: sentence is prose", !EnglishAutocorrect.IsTechnicalContext("see you tomorrow"));
+    Check("tech: email user part is prose", !EnglishAutocorrect.IsTechnicalContext("jeff"));
+    Check("tech: email domain", EnglishAutocorrect.IsTechnicalContext("jeff@gmail"));
+    Check("tech: email tld", EnglishAutocorrect.IsTechnicalContext("jeff@gmail.co"));
+    Check("tech: dotted host", EnglishAutocorrect.IsTechnicalContext("example.com"));
+    Check("tech: url path", EnglishAutocorrect.IsTechnicalContext("https://site.com/do"));
+    Check("tech: underscore handle", EnglishAutocorrect.IsTechnicalContext("my_name"));
+    Check("tech: space ends run", !EnglishAutocorrect.IsTechnicalContext("jeff@gmail.com and"));
+    Check("tech: hyphen word is prose", !EnglishAutocorrect.IsTechnicalContext("well-known"));
+    Check("tech: parenthesised word is prose", !EnglishAutocorrect.IsTechnicalContext("(hello"));
+    Check("tech: quoted word is prose", !EnglishAutocorrect.IsTechnicalContext("\"hello"));
+
+    var tmpAc = Path.Combine(Path.GetTempPath(), "mboard-tests-ac-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(tmpAc);
+    var eng = new KeyboardEngine(File.Exists(dictPath) ? dictPath : null, tmpAc);
+    var spell = new FakeSpell(new Dictionary<string, string[]>
+    {
+        ["wrok"] = new[] { "work", "wrack" },
+        ["recieve"] = new[] { "receive" },
+        ["thankyou"] = new[] { "thank you", "thank" },
+        ["gmial"] = new[] { "gmail" },
+        ["zzqx"] = Array.Empty<string>(),
+    });
+    eng.Spell = spell;
+    var shown = new List<SuggestionItem>();
+    eng.CandidatesUpdated += (items, _, _, _, _) => { lock (shown) { shown.Clear(); shown.AddRange(items); } };
+    List<SuggestionItem> Shown() { lock (shown) return shown.ToList(); }
+    string app = "notepad.exe";
+    string doc = "";
+    KeyEventResponse Key(int vk, bool shift = false)
+    {
+        var before = doc.Length > 64 ? doc[^64..] : doc;
+        var r = eng.HandleRequest(new KeyEventRequest
+        {
+            VkCode = vk, Shift = shift, App = app, Before = before, BeforeIsStart = before.Length == doc.Length,
+        });
+        var commit = r.CommitText ?? "";
+        if (r.ReplaceBefore is string rb) { if (doc.EndsWith(rb, StringComparison.Ordinal)) doc = doc[..^rb.Length] + commit; }
+        else doc += commit;
+        if (!r.Handled)
+        {
+            if (vk >= 'A' && vk <= 'Z') doc += shift ? (char)vk : char.ToLowerInvariant((char)vk);
+            else if (vk == 0x20) doc += " ";
+            else if (vk == 0x0D) doc += "\n";
+            else if (vk == 0x08 && doc.Length > 0) doc = doc[..^1];
+            else if (charToVk.FirstOrDefault(kv => kv.Value == (vk, shift)).Key is char pc && pc != '\0' && !char.IsLetter(pc)) doc += pc;
+        }
+        return r;
+    }
+    void Type(string text) { foreach (char ch in text) { if (ch == ' ') Key(0x20); else { var (vk, sh) = charToVk[ch]; Key(vk, sh); } } }
+
+    Key(0x20, shift: true); // EN mode
+    doc = "";
+    Type("teh ");
+    Check($"engine: Space autocorrects teh -> '{doc}'", doc == "the ");
+    Key(0x08);
+    Check($"engine: Backspace restores typed word -> '{doc}'", doc == "teh");
+    Key(0x20);
+    Check($"engine: reverted word not corrected again -> '{doc}'", doc == "teh ");
+    doc = "";
+    Type("Wrok.");
+    Check($"engine: punctuation autocorrects via spelling dictionary -> '{doc}'", doc == "Work.");
+    doc = "";
+    Type("see you tmrw");
+    Key(0x0D);
+    Check($"engine: chat shorthand untouched on Enter -> '{doc}'", doc == "see you tmrw\n");
+    doc = "";
+    Type("dont");
+    Key(0x0D);
+    Check($"engine: Enter autocorrects -> '{doc}'", doc == "don't\n");
+    doc = "";
+    Type("jeff@gmial.com ");
+    Check($"engine: email left alone -> '{doc}'", doc == "jeff@gmial.com ");
+    doc = "";
+    Type("jeff@gmia");
+    Check("engine: no suggestion bar inside an email", Shown().Count == 0);
+    doc = "";
+    app = "code.exe";
+    Type("teh ");
+    Check($"engine: no autocorrect in VS Code -> '{doc}'", doc == "teh ");
+    app = "notepad.exe";
+    doc = "";
+
+    // Tap-to-correct: fix first, then the typed spelling in quotes.
+    Type("recieve");
+    var rows = Shown();
+    Check($"tap-to-correct: fix first -> {string.Join(" | ", rows.Select(r => r.Title))}",
+        rows.Count >= 2 && rows[0].Title == "receive" && rows[0].Kind == CandidateKind.Replace);
+    Check("tap-to-correct: keep row second", rows.Count >= 2 && rows[1].Kind == CandidateKind.Keep && rows[1].Title == "“recieve”");
+    Key(0x28); Key(0x28); Key(0x0D); // select the keep row, Enter
+    Check($"keep row inserts nothing -> '{doc}'", doc == "recieve");
+    Key(0x20);
+    Check($"kept spelling not autocorrected -> '{doc}'", doc == "recieve ");
+    doc = "";
+    Type("thankyou");
+    rows = Shown();
+    Check($"spelling guess splits a missed space -> {string.Join(" | ", rows.Select(r => r.Title))}",
+        rows.Count > 0 && rows[0].Title == "thank you");
+    Key(0x09);
+    Check($"Tab takes the split -> '{doc}'", doc == "thank you");
+    doc = "";
+    Key(0x20);
+    doc = "";
+    Type("zzqx");
+    Check("no keep row without a fix", Shown().All(r => r.Kind != CandidateKind.Keep));
+
+    // Click outside the bar / app switch: the bar closes (Mac 0.6.x).
+    doc = "";
+    Key(0x20); doc = "";
+    Type("invo");
+    Check("bar open before click", Shown().Count > 0);
+    eng.DismissCandidates();
+    Check("click outside closes the bar", Shown().Count == 0);
+
+    // Auto Grammar status line (tray).
+    Check($"grammar status off -> {eng.AutoGrammarStatus}", eng.AutoGrammarStatus == "Status: off");
+
+    // Setting off: nothing changes silently.
+    eng.Settings.EnglishAutocorrect = false;
+    doc = "";
+    Key(0x20); doc = "";
+    Type("teh ");
+    Check($"autocorrect off -> '{doc}'", doc == "teh ");
+    eng.Settings.EnglishAutocorrect = true;
 }
 
 if (fails > 0)
@@ -1605,4 +1773,15 @@ sealed class FakeAuthenticode : UpdateIntegrity.IAuthenticodeVerifier
             _info = new UpdateIntegrity.AuthenticodeInfo(true, thumbprint, "MBoard Test");
     }
     public UpdateIntegrity.AuthenticodeInfo? Inspect(string filePath) => _info;
+}
+
+sealed class FakeSpell : ISpellGuesser
+{
+    private readonly Dictionary<string, string[]> _misspelled;
+    public FakeSpell(Dictionary<string, string[]> misspelled) => _misspelled = misspelled;
+    public bool IsMisspelled(string word) => _misspelled.ContainsKey(word.ToLowerInvariant());
+    public string? AutocorrectGuess(string word) =>
+        _misspelled.TryGetValue(word.ToLowerInvariant(), out var g) && g.Length > 0 ? g[0] : null;
+    public IReadOnlyList<string> Guesses(string word) =>
+        _misspelled.TryGetValue(word.ToLowerInvariant(), out var g) ? g : Array.Empty<string>();
 }
