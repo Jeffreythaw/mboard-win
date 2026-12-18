@@ -373,7 +373,8 @@ public sealed class AISuggester
         return sb.ToString();
     }
 
-    public async Task<List<SuggestionItem>> FetchCompletionsAsync(string prefix, string? previousWord, bool isBurmese, CancellationToken ct)
+    public async Task<List<SuggestionItem>> FetchCompletionsAsync(string prefix, string? previousWord, bool isBurmese, CancellationToken ct,
+                                                                   string? styleContext = null)
     {
         var cfg = CurrentConfig;
         var keys = cfg.ResolveApiKeys();
@@ -382,6 +383,8 @@ public sealed class AISuggester
 
         var lang = isBurmese ? "Burmese (Myanmar Unicode)" : "English";
         var ctx = string.IsNullOrWhiteSpace(previousWord) ? "" : $"Preceding word: \"{previousWord}\". ";
+        // AI Personal Learning: privacy-filtered style hint + frequent words (Mac userStyleContext).
+        if (!string.IsNullOrWhiteSpace(styleContext)) ctx = styleContext.Trim() + " " + ctx;
         var prompt = $"{ctx}Suggest 3 natural everyday {lang} words or short 2-word phrases that start with the exact prefix \"{prefix}\". Output ONLY a JSON array of strings.";
 
         try

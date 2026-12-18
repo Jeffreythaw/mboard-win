@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.3
+
+- **AI Personal Learning (opt-in, off by default)** — port of mboard-mac `AIUserLearner`. Tray → *AI Personal Learning (opt-in)*. About once a day, after 20 new words, your most-used Burmese and English words and word pairs are sent to the AI you set up under *Configure AI Key…* (privacy-filtered first: no digits, emails, URLs, paths or quotes). The AI returns a short style hint, personal phrases and next-word continuations, saved owner-only in `%APPDATA%\MBoard\ai-learned-phrases.json`. They then show offline as ✦ rows in the suggestion bar, and the style hint is added to AI completion requests. *Refresh AI Style Profile Now* runs it on demand; *Clear Learned Words…* also deletes the profile. After a failed request MBoard waits an hour before trying again. Nothing is sent while the toggle is off.
+- **Myanmar spelling corrections (optional, off by default)** — Mac `myCorrections`. Tray → *Myanmar Spelling Corrections*: common slips (`ကျနော်` → `ကျွန်တော်`, `မနက်ဖန်` → `မနက်ဖြန်`), a vowel sign typed twice, and asat + dot-below in the wrong order are offered as the first row (Tab replaces).
+- **Auto calculation checked in Myanmar mode:** typing `၁+၁=` shows `၁+၁=၂` (Tab appends ၂) and `၂` (replaces the sum), same as the Mac. New tests cover it.
+- Visible version **0.7.3**.
+
+
 ## 0.7.2
 
 Mac parity: the typing features mboard-mac added in 0.6.x–0.7.4 that Windows was still missing.

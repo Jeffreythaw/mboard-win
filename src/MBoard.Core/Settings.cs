@@ -12,6 +12,10 @@ public sealed class MBoardSettings
     /// <summary>Fix English spelling when a word is finished (Mac <c>englishAutocorrectEnabled</c>, default on).
     /// Backspace right after restores the typed word.</summary>
     [JsonPropertyName("englishAutocorrect")] public bool EnglishAutocorrect { get; set; } = true;
+    /// <summary>AI Personal Learning (Mac <c>aiPersonalLearningEnabled</c>): opt-in, off by default.</summary>
+    [JsonPropertyName("aiPersonalLearning")] public bool AIPersonalLearning { get; set; }
+    /// <summary>Myanmar spelling correction row (Mac <c>myCorrections</c>, default off).</summary>
+    [JsonPropertyName("myanmarCorrections")] public bool MyanmarCorrections { get; set; }
     [JsonPropertyName("learningEnabled")] public bool LearningEnabled { get; set; } = true;
     /// <summary>Engineering / personal dictionary suggestions (Mac <c>engineeringDictionary</c>, default on).</summary>
     [JsonPropertyName("engineeringDictionary")] public bool EngineeringDictionary { get; set; } = true;

@@ -7,6 +7,12 @@ A native Windows 10/11 Burmese (Myanmar Unicode, **Pyidaungsu MM** on US QWERTY)
 - **`src/MBoard.Server/` (C# .NET 8 Windows WPF/Tray Host)**: Named Pipe server (`\\.\pipe\MBoardWinEngine`), System Tray (`MM`/`EN`, `Shift+Space` toggle), and host for candidate popup & AI suggestions.
 - **`tests/MBoard.Core.Tests/`**: Pyidaungsu MM typing tests (ported from `mboard-mac`), Burmese/English suggestion tests, AI key rotation tests and `KeyboardEngine` tests that simulate a TSF host (Shift handling, Tab/Esc/click, EN mode).
 
+## What's new in 0.7.3
+
+- **AI Personal Learning (opt-in):** learns your writing style from your frequent words (privacy-filtered) about once a day and suggests your own phrases offline. Tray → *AI Personal Learning (opt-in)* / *Refresh AI Style Profile Now*.
+- **Myanmar Spelling Corrections (optional):** common Burmese slips offered as the first suggestion.
+- Auto calculation works in Myanmar mode too: `၁+၁=` → `၂`.
+
 ## What's new in 0.7.2
 
 Mac parity for typing (mboard-mac 0.6.x–0.7.4):
@@ -72,7 +78,7 @@ Earlier Windows baseline before the 0.7.x parity line (learning, suggestions, ar
 
 ## Download & Install (Windows 10/11 x64)
 
-1. Download **`MBoard-Setup-v0.7.2-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
+1. Download **`MBoard-Setup-v0.7.3-x64.exe`** from [Releases](https://github.com/Jeffreythaw/mboard-win/releases).
 2. Double-click the installer (self-contained — no separate .NET Desktop Runtime install required). Setup automatically:
    - installs `MBoard.Server.exe`, `MBoardTSF.dll`, and the `Masterpiece Yay Chan Zin` Burmese font,
    - registers `MBoardTSF.dll` with Windows Text Services Framework (`regsvr32`),

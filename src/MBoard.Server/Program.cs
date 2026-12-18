@@ -82,6 +82,9 @@ public static class Program
         var autocorrectItem = new ToolStripMenuItem("Auto-correct Spelling (English)") { Checked = engine.EnglishAutocorrectEnabled, CheckOnClick = true };
         autocorrectItem.CheckedChanged += (_, _) => engine.EnglishAutocorrectEnabled = autocorrectItem.Checked;
 
+        var myCorrectionsItem = new ToolStripMenuItem("Myanmar Spelling Corrections") { Checked = engine.MyanmarCorrectionsEnabled, CheckOnClick = true };
+        myCorrectionsItem.CheckedChanged += (_, _) => engine.MyanmarCorrectionsEnabled = myCorrectionsItem.Checked;
+
         var replaceItem = new ToolStripMenuItem("Auto Text Replacement (Space)") { Checked = engine.AutoTextReplacement, CheckOnClick = true };
         replaceItem.CheckedChanged += (_, _) => engine.AutoTextReplacement = replaceItem.Checked;
 
@@ -136,6 +139,16 @@ public static class Program
 
         var aiConfigItem = new ToolStripMenuItem("Configure AI Key…");
         aiConfigItem.Click += (_, _) => ConfigureAiKeys(engine);
+
+        // Mac AIUserLearner: opt-in, sends privacy-filtered frequent words to the configured AI about once a day.
+        var aiLearnItem = new ToolStripMenuItem("AI Personal Learning (opt-in)") { Checked = engine.AIPersonalLearningEnabled, CheckOnClick = true };
+        aiLearnItem.CheckedChanged += (_, _) => engine.AIPersonalLearningEnabled = aiLearnItem.Checked;
+        var aiRefreshItem = new ToolStripMenuItem("Refresh AI Style Profile Now");
+        aiRefreshItem.Click += async (_, _) =>
+        {
+            var (title, message) = await engine.RefreshPersonalProfileAsync();
+            System.Windows.Forms.MessageBox.Show(message, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        };
 
         var rewriteSettings = new ToolStripMenuItem("Rewrite / Grammar Settings…");
         rewriteSettings.Click += (_, _) => OpenFile(engine.RewriteConfigPath);
@@ -496,6 +509,7 @@ public static class Program
         menu.Items.Add(sugItem);
         menu.Items.Add(learnItem);
         menu.Items.Add(autocorrectItem);
+        menu.Items.Add(myCorrectionsItem);
         menu.Items.Add(replaceItem);
         menu.Items.Add(editReplacements);
         menu.Items.Add(engineeringItem);
@@ -511,6 +525,8 @@ public static class Program
         menu.Items.Add(grammarItem);
         menu.Items.Add(grammarStatusItem);
         menu.Items.Add(aiConfigItem);
+        menu.Items.Add(aiLearnItem);
+        menu.Items.Add(aiRefreshItem);
         menu.Items.Add(rewriteSettings);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(clearItem);
@@ -526,6 +542,9 @@ public static class Program
             // rewrite-config.json may have been edited by hand.
             grammarItem.Checked = engine.AutoGrammarEnabled;
             grammarStatusItem.Text = engine.AutoGrammarStatus;
+            aiLearnItem.Checked = engine.AIPersonalLearningEnabled;
+            aiRefreshItem.Text = engine.IsLearningStyle ? "Learning Your Style…" : "Refresh AI Style Profile Now";
+            aiRefreshItem.Enabled = engine.AIPersonalLearningEnabled && !engine.IsLearningStyle;
             autocorrectItem.Checked = engine.EnglishAutocorrectEnabled;
             aiWritingItem.Checked = engine.RewriteEnabled;
             aboutItem.Text = $"MBoard {UpdateChecker.CurrentVersionText} for Windows";

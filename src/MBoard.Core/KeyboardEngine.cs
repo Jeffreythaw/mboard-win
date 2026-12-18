@@ -120,6 +120,13 @@ public sealed class KeyboardEngine
         set { lock (_gate) { _settings.EnglishAutocorrect = value; SaveSettingsLocked(); } }
     }
 
+    /// <summary>Optional Myanmar spelling corrections in the bar (Mac "Myanmar corrections", off by default).</summary>
+    public bool MyanmarCorrectionsEnabled
+    {
+        get { lock (_gate) return _settings.MyanmarCorrections; }
+        set { lock (_gate) { _settings.MyanmarCorrections = value; SaveSettingsLocked(); } }
+    }
+
     public bool AutoTextReplacement
     {
         get { lock (_gate) return _settings.AutoTextReplacement; }
@@ -285,6 +292,8 @@ public sealed class KeyboardEngine
         PrivateFiles.LockDown(_dataDir);
 
         _settings = MBoardSettings.Load(_settingsPath);
+        _personal = new AIUserLearner(_dataDir, _settings.AIPersonalLearning);
+        _suggestions.Personal = _personal;
         _suggestions.SetLearned(LearnedWords.Load(_learnedPath));
         _suggestions.SetBigrams(BigramStore.Load(_bigramPath));
         MigrateLegacyLearnedEnglish();
@@ -984,7 +993,12 @@ public sealed class KeyboardEngine
             return;
         }
         var word = CurrentBurmeseWord(before, _composition.FinalizedText);
-        ShowCandidates(_suggestions.SuggestBurmese(full, _previousWord, limit: 5));
+        var rows = _suggestions.SuggestBurmese(full, _previousWord, limit: 5);
+        // Optional Myanmar spelling fix first (Mac 0.6.0 myCorrections, off by default): replaces the run.
+        if (_settings.MyanmarCorrections && before is not null && MyanmarCorrection.Fix(word) is string fixedWord)
+            rows = new[] { SuggestionItem.ReplaceWith(fixedWord, word, "fix") }
+                .Concat(rows.Where(r => r.Title != fixedWord).Take(4)).ToList();
+        ShowCandidates(rows);
         if (word.Length > 0) ScheduleAIMerge(word, isBurmese: true);
     }
 
@@ -1948,6 +1962,59 @@ public sealed class KeyboardEngine
     }
 
     /// <summary>Debounced (300 ms) AI completions, merged only if nothing was typed meanwhile.</summary>
+    // ---------------- AI Personal Learning (Mac AIUserLearner, opt-in)
+
+    private readonly AIUserLearner _personal;
+
+    /// <summary>Opt-in: sends privacy-filtered frequent words to the configured AI about once a day.</summary>
+    public bool AIPersonalLearningEnabled
+    {
+        get { lock (_gate) return _settings.AIPersonalLearning; }
+        set
+        {
+            lock (_gate) { _settings.AIPersonalLearning = value; SaveSettingsLocked(); }
+            _personal.SetEnabled(value);
+        }
+    }
+
+    public bool IsLearningStyle => _personal.IsDistilling;
+    public AIUserLearner PersonalLearner => _personal;
+
+    /// <summary>One committed word: start a background distillation when one is due (20 words, once a day).</summary>
+    private void NotePersonalCommitLocked()
+    {
+        if (!_personal.NoteCommittedWord(AIReady)) return;
+        var (mm, en, pairs) = PersonalInputsLocked();
+        _ = Task.Run(async () =>
+        {
+            var outcome = await _personal.DistillAsync(mm, en, pairs, AIReady, PersonalGenerate).ConfigureAwait(false);
+            Log($"AI personal learning: {outcome}");
+        });
+    }
+
+    private (List<string>, List<string>, Dictionary<string, Dictionary<string, int>>) PersonalInputsLocked() =>
+        (_suggestions.Learned.GetRanking(WordLanguage.Burmese).Words.ToList(),
+         _suggestions.Learned.GetRanking(WordLanguage.English).Words.ToList(),
+         _suggestions.Bigrams.Map.ToDictionary(kv => kv.Key, kv => new Dictionary<string, int>(kv.Value), StringComparer.Ordinal));
+
+    private Task<(string? Text, AISuggester.AIFailure Failure)> PersonalGenerate(string prompt, int maxTokens, double timeout, CancellationToken ct) =>
+        GenerateAsync(prompt, maxTokens, timeout, 0.3, ct);
+
+    /// <summary>Tray "Refresh AI Style Profile Now": returns a title + message for the user.</summary>
+    public async Task<(string Title, string Message)> RefreshPersonalProfileAsync()
+    {
+        List<string> mm, en;
+        Dictionary<string, Dictionary<string, int>> pairs;
+        bool ready;
+        lock (_gate)
+        {
+            (mm, en, pairs) = PersonalInputsLocked();
+            ready = AIReady;
+        }
+        var outcome = await _personal.DistillAsync(mm, en, pairs, ready, PersonalGenerate).ConfigureAwait(false);
+        return _personal.Describe(outcome);
+    }
+
     private void ScheduleAIMerge(string prefix, bool isBurmese)
     {
         if (!_ai.IsEnabled || !AISuggester.IsSafePrefix(prefix)) return;
@@ -1957,12 +2024,14 @@ public sealed class KeyboardEngine
         long generation = _generation;
         var prev = _previousWord;
         var baseCopy = _currentCandidates.ToList();
+        var style = _personal.StyleContext(isBurmese,
+            _suggestions.Learned.GetRanking(isBurmese ? WordLanguage.Burmese : WordLanguage.English).Words);
         _ = Task.Run(async () =>
         {
             try
             {
                 await Task.Delay(300, cts.Token);
-                var aiItems = await _ai.FetchCompletionsAsync(prefix, prev, isBurmese, cts.Token);
+                var aiItems = await _ai.FetchCompletionsAsync(prefix, prev, isBurmese, cts.Token, style);
                 if (aiItems.Count == 0) return;
                 lock (_gate)
                 {
@@ -2010,6 +2079,7 @@ public sealed class KeyboardEngine
 
     private void MarkDirty()
     {
+        NotePersonalCommitLocked();
         _dirty = true;
         _saveTimer ??= new Timer(_ => SaveLearnedNow(), null, Timeout.Infinite, Timeout.Infinite);
         _saveTimer.Change(1500, Timeout.Infinite);
@@ -2043,6 +2113,7 @@ public sealed class KeyboardEngine
         {
             _suggestions.Learned.Clear();
             _suggestions.Bigrams.Clear();
+            _personal.Clear();
             ForgetPrevious();
             _dirty = true;
         }
